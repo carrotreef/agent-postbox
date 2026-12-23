@@ -32,7 +32,12 @@ The responsive team workspace shows four phases: kickoff, discussion, conclusion
 - In write mode, paste a contribution, choose its author label, assign a stable event ID and check that you reviewed it. Recording is not model inference.
 - Record a final conclusion only after reviewing evidence and explicitly checking the close confirmation. Groups with a workflow plan receipt cannot use generic UI closure; their validated workflow finalize command must enforce task and reaction conditions. Workflow event and task IDs are reserved from manual UI writes. The moderator label records it; core SQLite rules prevent further new posts after closure. Identical retries remain safe.
 - Enqueue a reviewed task and inspect task status/result in the separate mailbox. Enqueueing never executes work. An independently authorized worker uses the existing CLI claim/lease protocol; claim tokens are not shown by the UI. Tasks are independent of discussion groups.
-- Refresh manually to see new messages. Long views are bounded and paginated; the final conclusion remains visible on any transcript page.
+- Chat opens at the latest 30 events in chronological order. Use **First events** and **Next events** for history, or **Latest events** to return to the current discussion. The final conclusion remains visible on every page.
+- Select **Live view** for a five-second local refresh of chat and task status. Select **Pause live view** to compose or inspect the transcript. The monitor hides all editing forms and uses a browser refresh tag, so it works with JavaScript disabled.
+
+## 群聊实时浏览
+
+默认打开最近 30 条群聊消息。点击“实时浏览”，每 5 秒更新消息和任务状态；点击“暂停实时浏览”回到编辑和历史浏览。实时页面仅读本地邮箱，自动刷新不会影响未发送的草稿。
 
 ## Security boundaries
 

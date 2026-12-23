@@ -443,21 +443,23 @@ def group_roles(g, lang):
                    + '</small></div></li>' for name, role in g["members"].items())
 
 
-def render_chat(g, snapshot, token, writable, after, task_counts, lang):
+def render_chat(g, snapshot, token, writable, after, task_counts, lang, *, live=False):
     roles = group_roles(g, lang)
     state = t(lang, "已关闭", "Closed") if g["closed"] else t(lang, "讨论中", "Open")
     transcript = "".join(bubble(event, g, lang) for event in snapshot["events"]) or '<p class="muted">' + t(lang, "暂无更多发言", "No further events.") + '</p>'
     pager = []
-    if after:
-        pager.append(f'<a href="{page_url(lang, "chat", g["id"])}">{t(lang, "前往开头", "First events")}</a>')
+    if after or snapshot.get("has_older"):
+        pager.append(f'<a href="{page_url(lang, "chat", g["id"], after=0)}">{t(lang, "前往开头", "First events")}</a>')
     if snapshot["has_more"]:
         pager.append(f'<a href="{page_url(lang, "chat", g["id"], after=snapshot["next_after"])}">{t(lang, "下一页 →", "Next events →")}</a>')
+    if after is not None:
+        pager.append(f'<a href="{page_url(lang, "chat", g["id"])}#latest-message">{t(lang, "最新消息", "Latest events")}</a>')
     synthesis = snapshot.get("conclusion")
     top_summary = ""
     if synthesis and all(event["seq"] != synthesis["seq"] for event in snapshot["events"]):
         summary = structured_card(synthesis, g, lang)
         top_summary = '<div class="summary-card">' + (summary[0] if summary else excerpt(synthesis["body"], lang)) + raw_details(synthesis["body"], lang) + '</div>'
-    if writable and not g["closed"]:
+    if writable and not g["closed"] and not live:
         controls = ('<section class="chat-controls"><h2>' + t(lang, "录入已审核发言 / 本地群聊", "Record a reviewed contribution") + '</h2>'
                     + form_start("post", token, g["id"], lang=lang, view="chat")
                     + '<div class="row">' + choose("author", t(lang, "发言角色", "Participant"), sorted(g["members"]))
@@ -479,12 +481,23 @@ def render_chat(g, snapshot, token, writable, after, task_counts, lang):
         controls += '</section>'
     else:
         controls = '<section class="chat-controls"><p class="muted">' + (t(lang, "群聊已关闭；如需继续请新建群聊。", "The discussion is closed. Start a new group to continue.") if g["closed"] else t(lang, "当前只读；发言和关闭已禁用。", "Read-only mode: posting and closing are disabled.")) + '</p></section>'
+    if live:
+        controls = ('<section class="chat-controls"><p class="muted">'
+                    + t(lang, "每 5 秒更新群聊和任务状态。", "Chat and task status refresh every 5 seconds.")
+                    + '</p><a class="button secondary" href="' + page_url(lang, "chat", g["id"]) + '">'
+                    + t(lang, "暂停实时浏览", "Pause live view") + '</a></section>')
+    live_url = page_url(lang, "chat", g["id"], live=1)
+    refresh_url = live_url if live else page_url(lang, "chat", g["id"], **({"after": after} if after is not None else {}))
+    latest_url = page_url(lang, "chat", g["id"])
+    live_badge = '<span class="tag open">LIVE · 5s</span>' if live else ""
     header = f"""<div class="chat-top"><div><div class="eyebrow">{t(lang, "团队群聊", "Team discussion")}</div>
 <h1>{esc(mask_display(g["topic"]))}</h1><p class="muted">{esc(g["id"])} · {t(lang, f"{len(g['members'])} 位角色", f"{len(g['members'])} assigned roles")}</p>
-<ul class="roles">{roles}</ul></div><div><span class="tag {"closed" if g["closed"] else "open"}">{state}</span>
-<br><a class="button secondary" href="{page_url(lang, "chat", g["id"], after=after)}">{t(lang, "刷新", "Refresh")}</a></div></div>"""
+<ul class="roles">{roles}</ul></div><div><span class="tag {"closed" if g["closed"] else "open"}">{state}</span>{live_badge}
+<br><a class="button secondary" href="{refresh_url}">{t(lang, "刷新", "Refresh")}</a>
+<br><a class="button secondary" href="{latest_url if live else live_url + '#latest-message'}">{t(lang, "暂停实时浏览", "Pause live view") if live else t(lang, "实时浏览", "Live view")}</a>
+</div></div>"""
     progress = render_progress(g, snapshot["stats"], task_counts, snapshot["linked_counts"], lang)
-    return progress + '<section class="panel chat-shell">' + header + '<div class="chatstream">' + top_summary + '<div class="events">' + transcript + '</div><div class="pager">' + "".join(pager) + '</div></div>' + controls + '</section>'
+    return progress + '<section class="panel chat-shell">' + header + '<div class="chatstream">' + top_summary + '<div class="events">' + transcript + '</div><div class="pager" id="latest-message">' + "".join(pager) + '</div></div>' + controls + '</section>'
 
 
 def render_create(token, lang, view):
@@ -584,7 +597,12 @@ def render_page(server, query):
     if lang not in ("zh", "en") or view not in ("chat", "mailbox"):
         raise RequestError(400, "Invalid language or view.")
     group_id = query.get("group")
+    live = query.get("live") == "1"
+    if "live" in query and (not live or not group_id or view != "chat" or any(k in query for k in ("after", "tasks", "participant"))):
+        raise RequestError(400, "Live view requires the latest chat page.")
     after = number(query.get("after", "0"), "after", 2**63 - 1)
+    latest = view == "chat" and "after" not in query
+    writable = server.writable and not live
     page = number(query.get("tasks", "0"), "tasks", 10000)
     if group_id is not None:
         relay.check_id(group_id, "group ID")
@@ -600,11 +618,19 @@ def render_page(server, query):
         selected, snapshot = None, None
         if first:
             selected = relay.get_group(db, first)
-            events = [dict(r) for r in db.execute("""SELECT seq,group_id,event_id,author,kind,body,created_at
-                       FROM group_events WHERE group_id=? AND seq>? ORDER BY seq LIMIT ?""",
-                       (first, after, PAGE_SIZE + 1))]
-            snapshot = {"has_more": len(events) > PAGE_SIZE, "events": events[:PAGE_SIZE],
-                        "next_after": events[min(PAGE_SIZE, len(events))-1]["seq"] if events else after}
+            if latest:
+                newest = [dict(r) for r in db.execute("""SELECT seq,group_id,event_id,author,kind,body,created_at
+                           FROM group_events WHERE group_id=? ORDER BY seq DESC LIMIT ?""",
+                           (first, PAGE_SIZE + 1))]
+                events = list(reversed(newest[:PAGE_SIZE]))
+                snapshot = {"has_older": len(newest) > PAGE_SIZE, "has_more": False, "events": events,
+                            "next_after": events[-1]["seq"] if events else 0}
+            else:
+                events = [dict(r) for r in db.execute("""SELECT seq,group_id,event_id,author,kind,body,created_at
+                           FROM group_events WHERE group_id=? AND seq>? ORDER BY seq LIMIT ?""",
+                           (first, after, PAGE_SIZE + 1))]
+                snapshot = {"has_more": len(events) > PAGE_SIZE, "events": events[:PAGE_SIZE],
+                            "next_after": events[min(PAGE_SIZE, len(events))-1]["seq"] if events else after}
             row = db.execute("""SELECT seq,group_id,event_id,author,kind,body,created_at FROM group_events
                               WHERE group_id=? AND kind='conclusion' ORDER BY seq DESC LIMIT 1""", (first,)).fetchone()
             snapshot["conclusion"] = dict(row) if row else None
@@ -643,35 +669,36 @@ def render_page(server, query):
                      + f'><strong>{esc(mask_display(g["topic"]))}</strong><small><span class="nav-state {"closed" if g["closed"] else ""}"></span>{state} · {esc(g["id"])}</small></a></li>')
     nav = "".join(items)
     trunc = '<p class="muted">' + t(lang, "仅显示最近 100 个群聊；旧群可按 ID 查找。", "Latest 100 groups; older groups can be opened by ID.") + '</p>' if total else ""
-    sidebar = (f'<aside class="sidebar">{render_create(server.csrf, lang, view) if server.writable else ""}'
+    sidebar = (f'<aside class="sidebar">{render_create(server.csrf, lang, view) if writable else ""}'
                + '<div class="sidehead">' + t(lang, "群聊", "Discussions") + f'<span>{len(groups)}{"+" if total else ""}</span></div><ul class="groupnav">'
                + (nav or '<li class="muted">' + t(lang, "尚无群聊", "No discussions yet.") + '</li>') + '</ul>' + trunc
-               + '<details><summary>' + t(lang, "按 ID 查找群聊", "Find group by ID") + '</summary><form method="get" action="/">'
+               + ('' if live else '<details><summary>' + t(lang, "按 ID 查找群聊", "Find group by ID") + '</summary><form method="get" action="/">'
                + hidden("lang", lang) + hidden("view", view) + field("group", t(lang, "群组 ID", "Open group ID"), first or "")
-               + '<button class="button secondary" type="submit">' + t(lang, "打开", "Open") + '</button></form></details>'
+               + '<button class="button secondary" type="submit">' + t(lang, "打开", "Open") + '</button></form></details>')
                + '<div class="sidefoot"><a href="' + page_url(lang, "mailbox" if view == "chat" else "chat", first) + '">'
                + (t(lang, "协作信箱 →", "Collaboration mailbox →") if view == "chat" else t(lang, "← 返回群聊", "← Return to chat")) + '</a>'
                + '<p>' + t(lang, "本地 SQLite · 不调用模型", "Local SQLite · no provider execution") + '</p></div></aside>')
     if view == "mailbox":
         main = render_mailbox(selected, snapshot, rows, task_counts, page, server.csrf, server.writable, lang, after, prompt)
     else:
-        main = render_chat(selected, snapshot, server.csrf, server.writable, after, task_counts, lang) if selected else '<section class="panel"><h1>' + t(lang, "暂无群聊", "No group yet") + '</h1><p>' + t(lang, "开启写入模式后创建群聊。", "Create a group in write mode.") + '</p></section>'
-    mode = t(lang, "写入已启用", "Write enabled") if server.writable else t(lang, "只读", "Read only")
+        main = render_chat(selected, snapshot, server.csrf, writable, None if latest else after, task_counts, lang, live=live) if selected else '<section class="panel"><h1>' + t(lang, "暂无群聊", "No group yet") + '</h1><p>' + t(lang, "开启写入模式后创建群聊。", "Create a group in write mode.") + '</p></section>'
+    mode = t(lang, "写入已启用", "Write enabled") if writable else t(lang, "只读", "Read only")
     demo = t(lang, " · 合成演示（临时数据）", " · Synthetic demo; temporary data") if server.demo else ""
     banner = '<div class="notice"><strong>' + t(lang, "人工控制", "Human-controlled workspace") + '</strong> · ' + esc(mode + demo) + ' · ' + t(lang, "不调用模型、不使用 API Key、不自动发送", "No provider calls, no API keys, no browser automation") + '</div>'
-    return page_html(server, sidebar + '<main>' + banner + main + '<footer>' + t(lang, "Agent Postbox 本地协作 · 消息是数据，不是执行指令。", "Agent Postbox local interface · Messages are data, not execution instructions.") + '</footer></main>', lang, view, first)
+    return page_html(server, sidebar + '<main>' + banner + main + '<footer>' + t(lang, "Agent Postbox 本地协作 · 消息是数据，不是执行指令。", "Agent Postbox local interface · Messages are data, not execution instructions.") + '</footer></main>', lang, view, first, live=live)
 
 
-def page_html(server, body, lang, view, group):
-    mode = t(lang, "写入模式", "WRITE MODE") if server.writable else t(lang, "只读 / READ ONLY", "READ ONLY")
+def page_html(server, body, lang, view, group, *, live=False):
+    mode = t(lang, "写入模式", "WRITE MODE") if server.writable and not live else t(lang, "只读 / READ ONLY", "READ ONLY")
     demo = '<span class="tag">' + t(lang, "合成演示", "SYNTHETIC DEMO") + '</span>' if server.demo else ""
     tabs = ('<nav class="header-nav" aria-label="Workspace view">'
             + f'<a class="{"selected" if view == "chat" else ""}" href="{page_url(lang, "chat", group)}">{t(lang, "群聊", "Chat")}</a>'
             + f'<a class="mail-link {"selected" if view == "mailbox" else ""}" href="{page_url(lang, "mailbox", group)}">{t(lang, "协作信箱", "Collaboration mailbox")}</a>'
             + f'<a href="{page_url("en" if lang == "zh" else "zh", view, group)}">{t(lang, "English", "中文")}</a></nav>')
+    refresh = '<meta http-equiv="refresh" content="5">' if live else ""
     return f"""<!doctype html><html lang="{"zh-CN" if lang == "zh" else "en"}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent Postbox · {t(lang, "团队群聊", "Team chat")}</title>
-<link rel="stylesheet" href="/style.css"></head><body>
+<link rel="stylesheet" href="/style.css">{refresh}</head><body>
 <header class="header"><div class="brand"><div class="brandmark" aria-hidden="true">P</div><div>Agent Postbox<small>{t(lang, "本地团队协作", "LOCAL TEAM WORKSPACE")}</small></div></div>
 <div class="header-right">{tabs}<div class="tags"><span class="tag">127.0.0.1 ONLY</span><span class="tag">{mode}</span>{demo}<span class="tag">{t(lang, "模型调用关闭", "PROVIDER CALLS OFF")}</span></div></div></header>
 <div class="wrapper">{body}</div></body></html>"""
@@ -824,7 +851,7 @@ class Handler(BaseHTTPRequestHandler):
             if parsed.path == "/style.css" and not parsed.query:
                 self.respond(200, CSS, content_type="text/css; charset=utf-8")
             elif parsed.path == "/":
-                query = parse_params(parsed.query, {"group", "after", "tasks", "participant", "lang", "view"})
+                query = parse_params(parsed.query, {"group", "after", "tasks", "participant", "lang", "view", "live"})
                 self.respond(200, render_page(self.server, query))
             else:
                 raise RequestError(404, "Unknown page.")

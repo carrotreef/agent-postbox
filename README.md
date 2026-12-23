@@ -30,7 +30,7 @@ flowchart LR
 - **Scriptable:** JSON output, explicit exit codes, bounded UTF-8 payloads.
 - **Portable:** export/import versioned JSON task envelopes between hosts through a transport you control.
 
-This is a collaboration layer, not another LLM framework. It does **not** launch models, automate websites, run message text, or guarantee exactly-once external side effects. Existing assistants or their controllers perform each turn. An optional, explicitly enabled local controller can sequence trusted, independently verified adapters automatically; raw provider CLI commands are dry-run/manual only.
+Postbox coordinates discussion and task handoffs; your existing assistants perform model turns and execute approved work. The optional controller sequences verified adapters with bounded rounds. Direct provider CLIs use the manual bridge. See [adapter setup](docs/roundtable-safety.md) for the execution contract.
 
 ## Local group workspace / 中文群聊
 
@@ -38,7 +38,7 @@ This is a collaboration layer, not another LLM framework. It does **not** launch
 python postbox_ui.py --demo --write
 ```
 
-Open the printed loopback URL. The synthetic demo is a team-chat-style workspace: concise message bubbles, roles, discussion and task progress. Switch between Chinese and English. Open the collaboration mailbox to inspect original texts, the exact stored task descriptions/acceptance criteria, and a fresh role prompt generated from the current transcript. Long messages are excerpts with expandable originals, not AI-invented summaries.
+Open the printed loopback URL. The synthetic demo is a team-chat-style workspace: concise message bubbles, roles, discussion and task progress. Switch between Chinese and English. Open the collaboration mailbox to inspect original texts, the exact stored task descriptions/acceptance criteria, and a fresh role prompt generated from the current transcript. Long messages have expandable originals. Chat opens at the latest 30 events; choose **Live view** to refresh messages and task status every five seconds. Pause to write a contribution or browse older events.
 
 For an existing mailbox, use `python postbox_ui.py --db mailbox.sqlite3` (read-only by default); restart with `--write` to enable human-reviewed local changes. The installed command is `agent-postbox-ui`. See [Local UI / 本地群聊](docs/local-ui.md) for instructions and security boundaries. The UI does not invoke provider models or execute tasks.
 
@@ -50,7 +50,7 @@ python examples/workflow_demo.py
 
 This offline demonstration starts one discussion, runs two mock discussion rounds, atomically queues two role-specific proposals, claims synthetic tasks, shares one success and one failure, and shows the other mock agents' reactions. No AI service, API key, account or network access is needed.
 
-The actual workflow can also import a human-reviewed structured proposal produced through official client turns, without pretending a hosted provider has been verified. A preview hash binds the reviewed proposal and conversation before atomic dispatch. A bounded local `watch` synchronizes explicitly shareable terminal task summaries without model calls or a persistent daemon. The discussion remains open until reviewed terminal statuses are synchronized and a human approves finalization. **Assignments are proposals, not execution permission**; workers must be authorized independently, and no task text is executed by Postbox.
+The workflow imports a reviewed structured proposal from an existing assistant session. A preview hash binds the reviewed proposal and conversation before atomic dispatch. A bounded local `watch` synchronizes explicitly shareable terminal task summaries without model calls or a persistent daemon. The discussion remains open until reviewed terminal statuses are synchronized and a human approves finalization. **Assignments are proposals, not execution permission**; workers must be authorized independently, and no task text is executed by Postbox.
 
 [Workflow quickstart and manual bridge](docs/workflow.md) · [Provider safety/verified adapter requirements](docs/roundtable-safety.md)
 
@@ -116,7 +116,7 @@ For independently verified, human-reviewed adapters only, a version 2 config add
 - Unconfirmed status, nonzero exit, **any unexpected stderr even with exit 0**, malformed output, warnings, timeout or interruption stop the group; earlier accepted messages remain visible and a failed turn is not posted. A human may inspect and continue manually.
 - Output spools to local temporary files, not logs. On Windows only the direct child is controlled. The controller is not a sandbox, secret scanner or guarantee of account safety, payment prevention or provider approval. Use least privileges and never run an untrusted adapter.
 
-Only deterministic mock subprocesses have been integration-tested. Real accounts have not been invoked.
+Integration tests cover deterministic local adapter subprocesses. Provider integration is a manual workflow.
 
 
 ### Group commands

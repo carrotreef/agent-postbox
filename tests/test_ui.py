@@ -265,7 +265,13 @@ class UITests(unittest.TestCase):
             for n in range(35):
                 relay.group_post(db, "pagination", f"extra-{n}", "solver", f"Message {n}")
             relay.group_post(db, "pagination", "final", "human", "Verified final synthesis", conclude=True)
-        first = self.request("/?group=pagination&lang=en")[1]
+        latest = self.request("/?group=pagination&lang=en")[1]
+        self.assertIn("First events", latest)
+        self.assertIn("Message 34", latest)
+        self.assertNotIn(">Message 0<", latest)
+        self.assertLess(latest.index("Message 10"), latest.index("Message 34"))
+        self.assertIn("Verified final synthesis", latest)
+        first = self.request("/?group=pagination&lang=en&after=0")[1]
         self.assertIn("Next events", first)
         self.assertIn("Verified final synthesis", first)
         link = re.search(r'href="(\?[^"]*|/\?[^"]*)">Next events', first)
@@ -274,6 +280,42 @@ class UITests(unittest.TestCase):
         second = self.request(unescape(link.group(1)))[1]
         self.assertIn("Message 34", second)
         self.assertIn("Verified final synthesis", second)
+
+    def test_live_view_follows_new_posts_and_does_not_render_forms(self):
+        target = "/?group=feature-review&lang=en&live=1"
+        code, page, headers = self.request(target)
+        self.assertEqual(code, 200)
+        self.assertIn('<meta http-equiv="refresh" content="5">', page)
+        self.assertEqual(page.count("Pause live view"), 2)
+        self.assertIn("LIVE", page)
+        self.assertNotIn("<form", page)
+        self.assertNotIn('name="csrf"', page)
+        self.assertNotIn("<script", page)
+        self.assertIn("default-src 'none'", headers["Content-Security-Policy"])
+        self.assertIn("connect-src 'none'", headers["Content-Security-Policy"])
+        with relay.connect(self.path) as db:
+            relay.group_post(db, "feature-review", "test-live", "critic", "New live contribution")
+            task = relay.claim(db, "runner", "live-test")
+            relay.finish(db, task["id"], task["token"], "done", "Synthetic result")
+        updated = self.request(target)[1]
+        self.assertIn("New live contribution", updated)
+        self.assertIn("0 queued/claimed task(s)", updated)
+        self.assertIn("2 done, 1 failed", updated)
+        self.assertNotIn("Synthetic result", updated)
+        normal = self.request("/?group=feature-review&lang=en")[1]
+        self.assertNotIn('http-equiv="refresh"', normal)
+        self.assertIn('action="/post"', normal)
+        self.assertIn("Live view", normal)
+
+    def test_live_view_invalid_query_and_readonly_server(self):
+        for query in ("live=1", "group=feature-review&live=0", "group=feature-review&live=1&after=0",
+                      "group=feature-review&live=1&view=mailbox", "group=feature-review&live=1&participant=critic"):
+            self.assertEqual(self.request("/?" + query)[0], 400, query)
+        server, thread = self.launch(False)
+        self.addCleanup(self.stop, server, thread)
+        code, page, _ = self.request("/?group=feature-review&live=1", server=server)
+        self.assertEqual(code, 200)
+        self.assertNotIn("<form", page)
 
     def test_chinese_default_and_private_mailbox_separation(self):
         with relay.connect(self.path) as db:
