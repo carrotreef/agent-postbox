@@ -11,6 +11,8 @@ Agent Postbox connects **authorized** assistants through one local SQLite file. 
 | DeepSeek browser chat | Human copy/paste of a scoped role prompt and approved reply | Manual bridge, no browser automation |
 | [Claude Code](https://code.claude.com/docs/en/cli-reference) | Optional human-supervised `claude -p` command | Optional; no Claude account required to use the Postbox examples |
 
+This is an independent, unofficial compatibility guide, not a provider-endorsed integration. Provider names and marks are used only for identification; the linked external documentation and client software remain under their own terms. Check current official documentation and the applicable account agreement before use.
+
 ## Account safety and provider limits
 
 **No API key in Postbox does not mean unlimited or free model access.** Account safety takes precedence over automation, and provider terms or product capabilities can change. The sources below were reviewed on 2026-12-23.
