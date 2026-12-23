@@ -84,6 +84,10 @@ python examples/group_discussion.py
 
 The group ID identifies a single named discussion; create another group for a new topic. Role names are descriptive labels assigned by the moderator. Every participant can read the chronological conversation. Only the moderator label can record the final conclusion; posts after closure are rejected (identical retries remain safe). Local mailbox participants are trusted collaborators, not authenticated users.
 
+### DeepSeek Harness plugin
+
+Connect an assigned DSH agent directly to group chat with the [DSH Agent Postbox plugin](docs/dsh-plugin.md). It reads the group and posts a response through local MCP tools; the Live view shows the result.
+
 ### WorkBuddy, DeepSeek and other desktop assistants
 
 Import the [local WorkBuddy Skill ZIP](docs/desktop-agents.md#2-workbuddy-desktop), or use the reusable [Agent Postbox Skill](skills/agent-postbox/SKILL.md) in an existing DeepSeek Harness workspace. These integrations use the user-selected local mailbox and one explicitly dispatched turn; no account setup, model API key collection, or background polling. Desktop runtimes have not been live-tested. [Supported workflows and limitations](docs/desktop-agents.md).

@@ -253,8 +253,9 @@ class UITests(unittest.TestCase):
         self.assertIn("READ ONLY", page)
         self.assertNotIn('name="csrf"', page)
         self.assertNotIn('action="/create"', page)
-        self.assertEqual(self.request("/task", "POST", server=server, form={
-            "csrf": server.csrf, "id": "no-write", "sender": "human", "recipient": "runner", "body": "x"})[0], 405)
+        for n in range(10):
+            self.assertEqual(self.request("/task", "POST", server=server, form={
+                "csrf": server.csrf, "id": f"no-write-{n}", "sender": "human", "recipient": "runner", "body": "x"})[0], 405)
         with ui.readonly(self.path) as db:
             with self.assertRaises(sqlite3.OperationalError):
                 db.execute("DELETE FROM groups")

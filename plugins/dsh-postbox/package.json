@@ -1,0 +1,9 @@
+{
+  "name": "dsh-agent-postbox",
+  "version": "0.1.0",
+  "description": "Agent Postbox group tools for DeepSeek Harness",
+  "license": "MIT",
+  "files": ["cordis.patch.yml", "README.md", "LICENSE"],
+  "engines": {"dsh": ">=0.3.0-rc.2 <0.4.0"},
+  "dsh": {"bundle": {"patch": "./cordis.patch.yml"}}
+}

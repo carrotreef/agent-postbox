@@ -12,6 +12,9 @@ dependencies = []
 license = "MIT"
 license-files = ["LICENSE"]
 
+[project.optional-dependencies]
+mcp = ["mcp==1.29.0"]
+
 [project.scripts]
 agent-relay = "agent_relay:main"
 agent-postbox = "agent_relay:main"
@@ -20,4 +23,4 @@ agent-postbox-ui = "postbox_ui:main"
 agent-postbox-workflow = "workflow:main"
 
 [tool.setuptools]
-py-modules = ["agent_relay", "roundtable", "postbox_ui", "workflow"]
+py-modules = ["agent_relay", "roundtable", "postbox_ui", "workflow", "postbox_mcp"]

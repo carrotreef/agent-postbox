@@ -10,3 +10,5 @@ build/
 dist/
 .venv/
 agent-postbox-workbuddy.zip
+
+*.local.patch.yml

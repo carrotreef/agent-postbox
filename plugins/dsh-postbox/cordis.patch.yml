@@ -1,0 +1,9 @@
+- insert:
+    - id: agent-postbox-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      disabled: true
+      config:
+        serverName: postbox
+        transport: stdio
+        command: python
+        args: ['-m', 'postbox_mcp']

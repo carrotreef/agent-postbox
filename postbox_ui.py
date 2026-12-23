@@ -865,8 +865,6 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             parsed = self.guard(post=True)
-            if not self.server.writable:
-                raise RequestError(405, "Read-only mode: writes are disabled.")
             if parsed.path not in POST_FIELDS or parsed.query:
                 raise RequestError(404, "Unknown action.")
             if self.one_header("Content-Type", required=True) not in (
@@ -881,6 +879,10 @@ class Handler(BaseHTTPRequestHandler):
             body = self.rfile.read(count)
             if len(body) != count:
                 raise RequestError(400, "Incomplete request body.")
+            # Consume a validated, bounded POST before closing. Windows can reset
+            # the socket if unread request bytes remain when returning 405.
+            if not self.server.writable:
+                raise RequestError(405, "Read-only mode: writes are disabled.")
             form = parse_params(body.decode("ascii"), POST_FIELDS[parsed.path] | {"lang", "view"})
             if not POST_FIELDS[parsed.path] <= set(form):
                 raise RequestError(400, "Missing required form field.")
