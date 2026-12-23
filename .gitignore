@@ -1,0 +1,12 @@
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+__pycache__/
+*.egg-info/
+build/
+dist/
+.venv/
+agent-postbox-workbuddy.zip

@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "local-agent-relay"
+version = "0.3.0rc1"
+description = "Durable, local-first group discussions and mailbox for cooperating AI agents"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+license = "MIT"
+license-files = ["LICENSE"]
+
+[project.scripts]
+agent-relay = "agent_relay:main"
+agent-postbox = "agent_relay:main"
+agent-postbox-roundtable = "roundtable:main"
+agent-postbox-ui = "postbox_ui:main"
+agent-postbox-workflow = "workflow:main"
+
+[tool.setuptools]
+py-modules = ["agent_relay", "roundtable", "postbox_ui", "workflow"]

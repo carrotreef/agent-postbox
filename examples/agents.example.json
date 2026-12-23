@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "rounds": 2,
+  "timeout_seconds": 120,
+  "agents": [
+    {
+      "name": "planner-manual",
+      "role": "solver",
+      "argv": [
+        "codex",
+        "exec",
+        "{prompt}"
+      ]
+    },
+    {
+      "name": "critic-manual",
+      "role": "reviewer",
+      "argv": [
+        "agy",
+        "-p",
+        "{prompt}"
+      ]
+    }
+  ],
+  "moderator": {
+    "name": "moderator-manual",
+    "argv": [
+      "codex",
+      "exec",
+      "{prompt}"
+    ]
+  }
+}
