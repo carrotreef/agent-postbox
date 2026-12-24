@@ -172,6 +172,10 @@ Example final fields (timestamps omitted):
 
 Optional local installation: `python -m pip install .` (requires a setuptools build environment; no runtime packages). Invoke the installed `agent-postbox` or `agent-relay` command in place of `python agent_relay.py`. No registry publication is implied.
 
+### Local model discussion (offline)
+
+With an existing local PyTorch/Transformers environment and a Qwen2-compatible safetensors model directory, one kickoff can drive two assigned roles through two discussion rounds and a moderator conclusion. The roles receive separate prompts and read the same SQLite transcript. See [local offline discussion](docs/local-offline.md) for the command, limits and resume behavior.
+
 ### Try the two-agent demonstration
 
 ```sh
