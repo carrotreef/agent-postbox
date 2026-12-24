@@ -58,3 +58,15 @@ This is an offline model path, not the subscription-client adapter: existing rou
 ## 中文
 
 输入一次任务，控制器将预设的方案、审查角色自动分派；两轮讨论中各角色读取已完成的共享消息，最后由主持人总结。失败会在群内发 `@user` 状态；复核后按相同参数加 `--run --resume`，已经完成的轮次不重跑。当前是同一个本机权重的独立角色提示，不代表多个不同厂商客户端已经同步接入。
+
+### Resume in the local browser
+
+For an existing group paused at its one human question, the operator can opt in to one explicit Web resume:
+
+```bash
+python postbox_ui.py --db mailbox.sqlite3 --write --local-resume-group my-local-group --local-model-dir ./local-qwen --local-model-sha256 YOUR_MODEL_FINGERPRINT
+```
+
+Replace the example group ID, model directory and fingerprint with those of the original discussion. Open its chat, record the reviewed reply, then confirm **Resume local discussion**. A background worker rechecks the checkpoint and exact reply prefix, reserves each turn before local inference, and uses the original token/time limits. Live view updates every five seconds. One resume request is accepted per UI process; the worker never retries automatically. The browser cannot select a model, path, command, or different group. No online provider is called.
+
+If the worker stops, inspect the transcript and use the original CLI with `--resume` only after reviewing the failure. An unresolved attempt from an interrupted process blocks both paths; no turn is silently rerun. Closing the browser does not cancel the worker.

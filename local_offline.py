@@ -208,7 +208,7 @@ def build_prompt(kickoff, author, instruction, complete, *, may_ask=False):
             + canonical(complete) + "\nYour assignment: " + instruction)
 
 
-def run_discussion(db, group_id, topic, kickoff, settings, generate, *, resume=False, human_questions=False):
+def run_discussion(db, group_id, topic, kickoff, settings, generate, *, resume=False, human_questions=False, expected_rows=None):
     settings_ok(settings)
     relay.check_text(topic, "topic")
     relay.check_text(kickoff, "kickoff")
@@ -217,10 +217,19 @@ def run_discussion(db, group_id, topic, kickoff, settings, generate, *, resume=F
     if type(human_questions) is not bool:
         raise relay.RelayError("human question mode must be boolean")
     plan = plan_body(settings, human_questions)
-    created = relay.group_create(db, group_id, topic, MODERATOR, ROLES, kickoff)["created"]
-    if not created and not resume:
-        raise relay.RelayError("local group already exists; inspect it and use --resume")
-    rows = snapshot(db, group_id)
+    if expected_rows is not None:
+        # A Web confirmation authorizes this exact existing prefix, never a later
+        # state or a newly created group. The first turn reservation rechecks it.
+        group = relay.get_group(db, group_id)
+        rows = snapshot(db, group_id)
+        if (not resume or rows != expected_rows or group["closed"]
+                or group["topic"] != topic or read_plan(group, rows) != human_questions):
+            raise relay.RelayError("confirmed local transcript changed; review manually")
+    else:
+        created = relay.group_create(db, group_id, topic, MODERATOR, ROLES, kickoff)["created"]
+        if not created and not resume:
+            raise relay.RelayError("local group already exists; inspect it and use --resume")
+        rows = snapshot(db, group_id)
     marker(rows[0], "kickoff", MODERATOR, "kickoff", kickoff)
     if len(rows) == 1:
         rows = append_checked(db, group_id, rows, PLAN_ID, MODERATOR, "message", plan)
