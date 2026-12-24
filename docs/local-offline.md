@@ -25,6 +25,30 @@ Use Live view to watch assignments and actual role replies. A response truncated
 
 If a turn reports an error, inspect the saved group and run the same command with `--run --resume`. The model fingerprint, device, token/time limits, kickoff and roles must match. Completed turns stay in the transcript and are not generated again; only the failed turn is retried. Replaying a finished group returns zero calls. If a process was interrupted before it could record its outcome, the durable attempt is left visible and automatic resume stops; review manually instead of repeating an uncertain turn. A conflicting external event stops the controller.
 
+## Human clarification
+
+Add `--human-questions` to the original run to let a role request one necessary task fact with a single line beginning `@user: `. The question is saved as a group event and the controller exits successfully with `state: waiting_for_user`, the question ID and hash, and its call count. No model runs while waiting; repeating the same command with `--resume` before answering returns the same question and zero calls. The question uses the original turn's second-attempt budget: no second question is allowed.
+
+Review the question in the live chat or CLI output. To record a reply, copy the actual question ID and hash from the waiting report:
+
+```sh
+python local_offline.py reply --db mailbox.sqlite3 --group metric-review --question-id QUESTION_ID --question-hash QUESTION_HASH --body "Use the synthetic fixture A." --confirm
+```
+
+Only enter non-sensitive task facts; chat and replies live in the local plaintext mailbox. The confirmed reply binds to a unique question identity in this group. Repeating the exact reply succeeds once without another event; a changed answer, wrong hash, stale question, intervening event or different group is rejected. The reply command never calls a model. The live chat shows the question and reply, but currently the reply entry point is CLI, not a self-executing or browser form.
+
+Then run the original command with the same `--run --human-questions --resume` options. Only pending work resumes, with the human answer included as transcript data. A finished group can still acknowledge an exact duplicate reply without writing anything.
+
+## Deterministic result check
+
+A separate read-only example checker verifies a final moderator response for a synthetic negative-amount validation test. For a matching test task, instruct the moderator to return a JSON object with `id`, `amount`, and `expected` fields, no other fields. Execute:
+
+```sh
+python local_offline.py validate --db mailbox.sqlite3 --group metric-review --checker synthetic-negative-amount
+```
+
+A nonblank string ID, negative integer amount and `expected: "invalid"` pass this fixed fixture contract. Exit 0 means pass, 4 means the final result failed the contract, and 2 means the group/check request is invalid. This checker never loads a model, writes the group, or runs response text as code. It is a small independent example, not a universal correctness validator.
+
 A closed conversation means all its turns finished, not that the answer was independently verified. Review the original task and final claims; several roles using the same weights can reinforce the same mistake.
 
 This is an offline model path, not the subscription-client adapter: existing roundtable v2 provider-status requirements and human-mediated external clients are unchanged.
