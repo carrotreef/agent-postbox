@@ -494,14 +494,24 @@ def render_local_controls(group, state, token, writable, lang, live):
             section += '<p>' + t(lang, "请暂停实时浏览后回复。", "Pause live view to reply.") + '</p>'
         else:
             section += '<p class="muted">' + t(lang, "当前只读，请用 --write 启动后回复。", "Read only; start with --write to reply.") + '</p>'
+    elif state.get("resume_state") == "running":
+        section += '<h2>' + t(lang, "本地模型正在继续", "Local model is resuming") + '</h2><p>' + t(lang, "请刷新或开启实时浏览查看进展。", "Refresh or enable live view to follow progress.") + '</p>'
     elif state["state"] == "answered":
-        section += ('<h2>' + t(lang, "已回复，待继续", "Reply recorded; awaiting resume") + '</h2><p>'
-                    + t(lang, "使用原来的本地讨论命令加 --resume 继续；网页不会启动模型。",
-                        "Resume with the original local discussion command and --resume; this page does not start a model.") + '</p>')
+        section += '<h2>' + t(lang, "已回复，待继续", "Reply recorded; awaiting resume") + '</h2>'
+        if state.get("resume_hash") and writable and not live:
+            section += (form_start("local-resume", token, group["id"], lang=lang, view="chat")
+                        + hidden("resume_hash", state["resume_hash"])
+                        + '<label class="check"><input type="checkbox" required name="confirm" value="resume-local">'
+                        + t(lang, "确认使用启动时固定的本地模型继续此群讨论。", "Confirm resuming this group with the configured local checkpoint.")
+                        + '</label><button type="submit">' + t(lang, "继续本地讨论", "Resume local discussion") + '</button></form>')
+        else:
+            section += '<p>' + t(lang, "使用原来的本地讨论命令加 --resume 继续；或由操作者启用本地继续功能。", "Resume using the original command with --resume or start the UI with explicit local resume configuration.") + '</p>'
     elif state["state"] == "closed":
         section += '<p class="muted">' + t(lang, "本地讨论已结束，可查看结论。", "Local discussion finished; review the conclusion.") + '</p>'
     else:
         section += '<p class="muted">' + t(lang, "此群由本地讨论控制器管理，请查看其运行状态。", "Local controller manages this group; inspect its run state.") + '</p>'
+    if state.get("resume_state") == "review":
+        section += '<p class="tag alert">@user ' + t(lang, "继续操作未完成，请检查本地群聊记录。", "Resume did not complete; inspect the local transcript.") + '</p>'
     if live:
         section += ('<p class="muted">' + t(lang, "每 5 秒更新群聊状态。", "Chat status refreshes every 5 seconds.")
                     + '</p><a class="button secondary" href="' + page_url(lang, "chat", group["id"]) + '">'
@@ -710,6 +720,8 @@ def render_page(server, query):
             snapshot["workflow_managed"] = db.execute(
                 "SELECT 1 FROM group_events WHERE group_id=? AND event_id='workflow-plan-v1'", (first,)).fetchone() is not None
             snapshot["local_discussion"] = local_question_view(db, selected)
+            if snapshot["local_discussion"] is not None:
+                server.decorate_resume(db, selected, snapshot["local_discussion"])
             prefix = task_prefix(first)
             selected["_task_statuses"] = {r["id"]: dict(r) for r in db.execute(
                 "SELECT id,recipient,status FROM messages WHERE substr(id,1,?)=? ORDER BY id LIMIT 100",
@@ -750,14 +762,14 @@ def render_page(server, query):
                + '<button class="button secondary" type="submit">' + t(lang, "打开", "Open") + '</button></form></details>')
                + '<div class="sidefoot"><a href="' + page_url(lang, "mailbox" if view == "chat" else "chat", first) + '">'
                + (t(lang, "协作信箱 →", "Collaboration mailbox →") if view == "chat" else t(lang, "← 返回群聊", "← Return to chat")) + '</a>'
-               + '<p>' + t(lang, "本地 SQLite · 不调用模型", "Local SQLite · no provider execution") + '</p></div></aside>')
+               + '<p>' + t(lang, "本地 SQLite · 不调用在线模型", "Local SQLite · no online provider execution") + '</p></div></aside>')
     if view == "mailbox":
         main = render_mailbox(selected, snapshot, rows, task_counts, page, server.csrf, server.writable, lang, after, prompt)
     else:
         main = render_chat(selected, snapshot, server.csrf, writable, None if latest else after, task_counts, lang, live=live) if selected else '<section class="panel"><h1>' + t(lang, "暂无群聊", "No group yet") + '</h1><p>' + t(lang, "开启写入模式后创建群聊。", "Create a group in write mode.") + '</p></section>'
     mode = t(lang, "写入已启用", "Write enabled") if writable else t(lang, "只读", "Read only")
     demo = t(lang, " · 合成演示（临时数据）", " · Synthetic demo; temporary data") if server.demo else ""
-    banner = '<div class="notice"><strong>' + t(lang, "人工控制", "Human-controlled workspace") + '</strong> · ' + esc(mode + demo) + ' · ' + t(lang, "不调用模型、不使用 API Key、不自动发送", "No provider calls, no API keys, no browser automation") + '</div>'
+    banner = '<div class="notice"><strong>' + t(lang, "人工控制", "Human-controlled workspace") + '</strong> · ' + esc(mode + demo) + ' · ' + (t(lang, "已配置一个群的显式本地继续操作；无在线 API", "Explicit local resume enabled for one group; no online API") if server.resume_config else t(lang, "不调用模型、不使用 API Key、不自动发送", "No provider calls, no API keys, no browser automation")) + '</div>'
     return page_html(server, sidebar + '<main>' + banner + main + '<footer>' + t(lang, "Agent Postbox 本地协作 · 消息是数据，不是执行指令。", "Agent Postbox local interface · Messages are data, not execution instructions.") + '</footer></main>', lang, view, first, live=live)
 
 
@@ -809,6 +821,7 @@ POST_FIELDS = {
     "/conclude": {"csrf", "group", "event_id", "body", "confirm"},
     "/task": {"csrf", "id", "sender", "recipient", "body"},
     "/human-reply": {"csrf", "group", "question_id", "question_hash", "body", "confirm"},
+    "/local-resume": {"csrf", "group", "resume_hash", "confirm"},
 }
 
 
@@ -835,16 +848,102 @@ class LocalServer(ThreadingHTTPServer):
     allow_reuse_address = False
     request_queue_size = 16
 
-    def __init__(self, path, *, port=8765, writable=False, demo=False):
+    def __init__(self, path, *, port=8765, writable=False, demo=False, local_resume=None):
         self.path = Path(path).expanduser().resolve()
         self.writable, self.demo = bool(writable), bool(demo)
         self.csrf = secrets.token_urlsafe(32)
         self.slots = threading.BoundedSemaphore(8)
-        with readonly(self.path):
-            pass
+        self.resume_lock = threading.Lock()
+        self.resume_config = None
+        self.resume_worker = None
+        self.resume_state = "idle"
+        with readonly(self.path) as db:
+            if local_resume is not None:
+                if not self.writable or self.demo:
+                    raise relay.RelayError("local resume requires an existing writable mailbox")
+                group_id, model_dir, fingerprint = local_resume
+                model_dir = Path(model_dir).resolve()
+                group = relay.get_group(db, group_id)
+                rows = local.snapshot(db, group_id)
+                enabled = local.read_plan(group, rows)
+                step = local.next_turn(rows, human_questions=enabled)
+                if (not enabled or group["closed"] or
+                        not (isinstance(step, dict) or rows[-1]["event_id"].startswith("local-reply."))):
+                    raise relay.RelayError("local resume requires a pending or just answered question")
+                settings = local.settings_ok(json.loads(rows[1]["body"])["settings"])
+                if settings["model_sha256"] != fingerprint or local.model_fingerprint(model_dir) != fingerprint:
+                    raise relay.RelayError("local checkpoint fingerprint does not match the plan")
+                question = local.question_reference(rows[-1] if isinstance(step, dict) else rows[-2])
+                prefix = rows if isinstance(step, dict) else rows[:-1]
+                self.resume_config = (group_id, model_dir, settings, group["topic"], prefix, question)
         super().__init__((HOST, port), Handler)
         self.host_header = f"{HOST}:{self.server_address[1]}"
         self.origin = f"http://{self.host_header}"
+
+    def resume_candidate(self, db, group_id):
+        config = self.resume_config
+        if config is None or config[0] != group_id or self.resume_state != "idle":
+            raise relay.RelayError("local resume is not configured or was already requested")
+        _, _, _, topic, prefix, question = config
+        group = relay.get_group(db, group_id)
+        rows = local.snapshot(db, group_id)
+        if (group["closed"] or group["topic"] != topic or len(rows) != len(prefix)+1
+                or rows[:-1] != prefix or not local.read_plan(group, rows)):
+            raise relay.RelayError("local question or reply changed")
+        local.read_reply(rows[-1], question)
+        step = local.next_turn(rows, human_questions=True)
+        if step is None or isinstance(step, dict):
+            raise relay.RelayError("no local turn eligible to resume")
+        proof = hashlib.sha256(local.canonical(rows).encode("utf-8")).hexdigest()
+        return rows, proof
+
+    def decorate_resume(self, db, group, state):
+        if self.resume_config is None or group["id"] != self.resume_config[0]:
+            return
+        with self.resume_lock:
+            state["resume_state"] = self.resume_state
+            if state["state"] == "answered" and self.resume_state == "idle":
+                try:
+                    _, state["resume_hash"] = self.resume_candidate(db, group["id"])
+                except relay.RelayError:
+                    pass
+
+    def start_resume(self, group_id, proof):
+        # No subprocess or model work on the HTTP thread. The single-flight
+        # state is held before the worker starts and never resets automatically.
+        with self.resume_lock:
+            with readonly(self.path) as db:
+                rows, expected = self.resume_candidate(db, group_id)
+            if not secrets.compare_digest(proof, expected):
+                raise relay.RelayError("confirmed local reply changed; reload the page")
+            self.resume_state = "running"
+            worker = threading.Thread(target=self.run_resume, args=(rows,), daemon=False)
+            self.resume_worker = worker
+            try:
+                worker.start()
+            except Exception:
+                self.resume_state = "review"
+                raise relay.RelayError("local worker could not start; inspect the group") from None
+
+    def run_resume(self, rows):
+        state = "review"
+        group_id, model_dir, settings, topic, _, _ = self.resume_config
+        try:
+            if local.model_fingerprint(model_dir) != settings["model_sha256"]:
+                raise relay.RelayError("checkpoint changed")
+            with relay.connect(self.path) as db:
+                result = local.run_discussion(db, group_id, topic, rows[0]["body"], settings,
+                    lambda prompt, author: local.call_model(model_dir, settings, prompt),
+                    resume=True, human_questions=True, expected_rows=rows)
+            if result["closed"]:
+                state = "done"
+        except Exception:
+            # The durable transcript contains any reserved turn/error. Never log
+            # model paths, prompt/answer text, or exception details.
+            pass
+        finally:
+            with self.resume_lock:
+                self.resume_state = state
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):
@@ -1003,6 +1102,11 @@ class Handler(BaseHTTPRequestHandler):
             self.error_page(503, "Mailbox change could not be confirmed. Inspect the current state before retrying.")
 
     def mutate(self, action, form):
+        if action == "/local-resume":
+            if form["confirm"] != "resume-local" or not re.fullmatch(r"[0-9a-f]{64}", form["resume_hash"]):
+                raise RequestError(400, "Explicit local resume confirmation is required.")
+            self.server.start_resume(form["group"], form["resume_hash"])
+            return url(group=form["group"], live="1")
         with relay.connect(self.server.path) as db:
             if action == "/create":
                 roles = relay.parse_members(form["members"].splitlines())
@@ -1055,7 +1159,13 @@ def main(argv=None):
     source.add_argument("--demo", action="store_true", help="temporary synthetic mailbox; no existing files touched")
     parser.add_argument("--port", type=int, default=8765, help="loopback port (0 chooses an available port)")
     parser.add_argument("--write", action="store_true", help="explicitly enable human-reviewed local writes")
+    parser.add_argument("--local-resume-group", help="one existing pending/answered local discussion")
+    parser.add_argument("--local-model-dir", type=Path, help="operator-selected local Qwen checkpoint")
+    parser.add_argument("--local-model-sha256", help="exact model fingerprint in the group's plan")
     args = parser.parse_args(argv)
+    resume_fields = (args.local_resume_group, args.local_model_dir, args.local_model_sha256)
+    if any(x is not None for x in resume_fields) and (not all(x is not None for x in resume_fields) or not args.write or args.demo):
+        parser.error("local resume requires all three local options, --db and --write")
     if not 0 <= args.port <= 65535:
         parser.error("port must be 0-65535")
     try:
@@ -1063,8 +1173,9 @@ def main(argv=None):
             path = Path(directory) / "demo.sqlite3" if args.demo else args.db
             if args.demo:
                 seed_demo(path)
-            with LocalServer(path, port=args.port, writable=args.write, demo=args.demo) as server:
-                print(f"Open {server.origin}/  [{'write enabled' if args.write else 'read only'}; no provider calls]", flush=True)
+            with LocalServer(path, port=args.port, writable=args.write, demo=args.demo,
+                             local_resume=resume_fields if all(x is not None for x in resume_fields) else None) as server:
+                print(f"Open {server.origin}/  [{'write enabled' if args.write else 'read only'}; no online provider calls]", flush=True)
                 server.serve_forever()
     except KeyboardInterrupt:
         return 0

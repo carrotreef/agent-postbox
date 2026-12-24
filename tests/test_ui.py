@@ -189,6 +189,164 @@ class UITests(unittest.TestCase):
             question=local.question_reference(next(r for r in rows if r["event_id"].startswith("local-question.")))
             self.assertTrue(local.reply_to_question(db,"race-local",question["id"],question["hash"],"A",confirm=True)["created"])
 
+    def test_web_resume_fixed_group_and_single_flight(self):
+        import local_offline as local
+        q=self.seed_local_question()
+        self.seed_local_question("other-local")
+        path=Path(self.temp.name)/"model-fixture"
+        path.mkdir()
+        calls=[]
+        entered,release=threading.Event(),threading.Event()
+        def generate(*args):
+            calls.append(args[-1])
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("test release not received")
+            return "Synthetic contribution"
+        with patch("local_offline.model_fingerprint",return_value="a"*64), patch("local_offline.call_model",side_effect=generate):
+            server=ui.LocalServer(self.path,port=0,writable=True,local_resume=("local-review",path,"a"*64))
+            worker=threading.Thread(target=server.serve_forever,daemon=True)
+            worker.start()
+            try:
+                token=self.token(server)
+                question={"group":"local-review","question_id":q["id"],"question_hash":q["hash"],"body":"A","confirm":"reply-reviewed"}
+                self.assertNotIn('action="/local-resume"',self.request("/?group=local-review",server=server)[1])
+                self.assertEqual(self.post("/human-reply",question,token=token,server=server)[0],303)
+                self.assertEqual(calls,[])
+                page=self.request("/?group=local-review",server=server)[1]
+                self.assertIn('action="/local-resume"',page)
+                proof=re.search(r'name="resume_hash" value="([0-9a-f]{64})"',page).group(1)
+                form={"group":"local-review","resume_hash":proof,"confirm":"resume-local"}
+                self.assertNotIn(str(path),page)
+                self.assertNotIn('action="/local-resume"',self.request("/?group=local-review&live=1",server=server)[1])
+                self.assertEqual(self.post("/local-resume",form,token=self.token(),server=self.server)[0],409)
+                self.assertEqual(self.post("/local-resume",form,token="x"*43,server=server)[0],403)
+                self.assertEqual(self.post("/local-resume",form,token=token,server=server,headers={"Origin":"https://evil.example"})[0],403)
+                self.assertEqual(self.post("/local-resume",form|{"group":"other-local"},token=token,server=server)[0],409)
+                self.assertEqual(self.post("/local-resume",form|{"resume_hash":"0"*64},token=token,server=server)[0],409)
+                self.assertEqual(self.post("/local-resume",form|{"model_dir":"other"},token=token,server=server)[0],400)
+                self.assertEqual(self.post("/local-resume",form|{"confirm":"no"},token=token,server=server)[0],400)
+                self.assertEqual(calls,[])
+                self.assertEqual(self.post("/local-resume",form,token=token,server=server)[0],303)
+                self.assertTrue(entered.wait(3))
+                self.assertEqual(self.post("/local-resume",form,token=token,server=server)[0],409)
+                self.assertIn("本地模型正在继续",self.request("/?group=local-review&lang=zh",server=server)[1])
+                release.set()
+                server.resume_worker.join(timeout=5)
+                self.assertFalse(server.resume_worker.is_alive())
+                self.assertEqual(len(calls),5)
+                self.assertIn("本地讨论已结束",self.request("/?group=local-review&lang=zh",server=server)[1])
+                self.assertEqual(self.post("/local-resume",form,token=token,server=server)[0],409)
+                with relay.connect(self.path) as db:
+                    rows=local.snapshot(db,"local-review")
+                    self.assertTrue(relay.get_group(db,"local-review")["closed"])
+                    self.assertEqual(sum(r["event_id"].startswith("local-attempt.") for r in rows),6)
+                    self.assertFalse(relay.get_group(db,"other-local")["closed"])
+            finally:
+                release.set()
+                if getattr(server,"resume_worker",None):
+                    server.resume_worker.join(timeout=5)
+                self.stop(server,worker)
+
+    def test_web_resume_model_error_is_durable_and_not_reissued(self):
+        import local_offline as local
+        q=self.seed_local_question()
+        path=Path(self.temp.name)/"model-fixture"; path.mkdir()
+        with relay.connect(self.path) as db:
+            local.reply_to_question(db,"local-review",q["id"],q["hash"],"reviewed",confirm=True)
+        with patch("local_offline.model_fingerprint",return_value="a"*64), patch("local_offline.call_model",side_effect=local.TurnError("timeout")) as model:
+            server=ui.LocalServer(self.path,port=0,writable=True,local_resume=("local-review",path,"a"*64))
+            thread=threading.Thread(target=server.serve_forever,daemon=True); thread.start()
+            second=ui.LocalServer(self.path,port=0,writable=True,local_resume=("local-review",path,"a"*64))
+            second_thread=threading.Thread(target=second.serve_forever,daemon=True); second_thread.start()
+            readonly,ro_thread=self.launch(False)
+            try:
+                page=self.request("/?group=local-review",server=server)[1]
+                proof=re.search(r'name="resume_hash" value="([0-9a-f]{64})"',page).group(1)
+                form={"group":"local-review","resume_hash":proof,"confirm":"resume-local"}
+                self.assertEqual(self.post("/local-resume",form,token=self.token(server),server=readonly)[0],405)
+                self.assertEqual(self.post("/local-resume",form,token=self.token(server),server=server)[0],303)
+                server.resume_worker.join(timeout=5)
+                self.assertFalse(server.resume_worker.is_alive())
+                self.assertEqual(self.post("/local-resume",form,token=self.token(second),server=second)[0],409)
+                self.assertEqual(model.call_count,1)
+                page=self.request("/?group=local-review&lang=en",server=server)[1]
+                self.assertIn("Resume did not complete",page)
+                self.assertIn("timeout",page)
+                with relay.connect(self.path) as db:
+                    rows=local.snapshot(db,"local-review")
+                    self.assertEqual(rows[-1]["event_id"],"local-error.r1.solver.2")
+                    self.assertFalse(relay.get_group(db,"local-review")["closed"])
+                with self.assertRaises(relay.RelayError):
+                    ui.LocalServer(self.path,port=0,writable=True,local_resume=("local-review",path,"a"*64))
+            finally:
+                self.stop(server,thread)
+                self.stop(second,second_thread)
+                self.stop(readonly,ro_thread)
+
+    def test_web_resume_checkpoint_change_and_restart(self):
+        import local_offline as local
+        q=self.seed_local_question()
+        path=Path(self.temp.name)/"model-fixture"
+        path.mkdir()
+        with relay.connect(self.path) as db:
+            local.reply_to_question(db,"local-review",q["id"],q["hash"],"reviewed",confirm=True)
+        with patch("local_offline.model_fingerprint",return_value="b"*64):
+            with self.assertRaises(relay.RelayError):
+                ui.LocalServer(self.path,port=0,writable=True,local_resume=("local-review",path,"a"*64))
+        with patch("local_offline.model_fingerprint",side_effect=["a"*64,"b"*64]), patch("local_offline.call_model") as model:
+            server=ui.LocalServer(self.path,port=0,writable=True,local_resume=("local-review",path,"a"*64))
+            thread=threading.Thread(target=server.serve_forever,daemon=True); thread.start()
+            try:
+                page=self.request("/?group=local-review",server=server)[1]
+                proof=re.search(r'name="resume_hash" value="([0-9a-f]{64})"',page).group(1)
+                form={"group":"local-review","resume_hash":proof,"confirm":"resume-local"}
+                self.assertEqual(self.post("/local-resume",form,token=self.token(server),server=server)[0],303)
+                server.resume_worker.join(timeout=5)
+                self.assertFalse(server.resume_worker.is_alive())
+                page=self.request("/?group=local-review&lang=en",server=server)[1]
+                self.assertIn("Resume did not complete",page)
+                self.assertNotIn('action="/local-resume"',page)
+                self.assertEqual(self.post("/local-resume",form,token=self.token(server),server=server)[0],409)
+                model.assert_not_called()
+                with relay.connect(self.path) as db:
+                    self.assertEqual(sum(r["event_id"].startswith("local-attempt.") for r in local.snapshot(db,"local-review")),1)
+            finally:
+                self.stop(server,thread)
+        # Existing CLI can resume; a later explicit startup permits only the
+        # same unconsumed reply, and an old Web CSRF cannot authorize it.
+        with relay.connect(self.path) as db:
+            result=local.run_discussion(db,"local-review","Synthetic local review","One synthetic task",
+                {"model_sha256":"a"*64,"device":"cpu","output_tokens":80,"timeout_seconds":20},
+                lambda *args:"Recovered via CLI",resume=True,human_questions=True)
+            self.assertTrue(result["closed"])
+            self.assertEqual(result["calls"],5)
+        with patch("local_offline.model_fingerprint",return_value="a"*64):
+            with self.assertRaises(relay.RelayError):
+                ui.LocalServer(self.path,port=0,writable=True,local_resume=("local-review",path,"a"*64))
+
+    def test_web_resume_interrupted_reservation_and_stale_prefix(self):
+        import local_offline as local
+        q=self.seed_local_question()
+        path=Path(self.temp.name)/"model-fixture"
+        path.mkdir()
+        with relay.connect(self.path) as db:
+            local.reply_to_question(db,"local-review",q["id"],q["hash"],"reviewed",confirm=True)
+            prior=local.snapshot(db,"local-review")
+            local.append_checked(db,"local-review",prior,"local-attempt.r1.solver.2","moderator","message",
+                                 local.attempt_body("r1.solver","solver",2))
+            # A competing/old worker has reserved this turn, so the exact
+            # previously reviewed prefix cannot silently restart.
+            with self.assertRaisesRegex(relay.RelayError,"confirmed local transcript changed"):
+                local.run_discussion(db,"local-review","Synthetic local review","One synthetic task",
+                    {"model_sha256":"a"*64,"device":"cpu","output_tokens":80,"timeout_seconds":20},
+                    lambda *args:self.fail("must not infer"),resume=True,human_questions=True,expected_rows=prior)
+        with patch("local_offline.model_fingerprint",return_value="a"*64):
+            with self.assertRaisesRegex(relay.RelayError,"unfinished attempt"):
+                ui.LocalServer(self.path,port=0,writable=True,local_resume=("local-review",path,"a"*64))
+            with self.assertRaises(relay.RelayError):
+                ui.LocalServer(self.path,port=0,writable=False,local_resume=("local-review",path,"a"*64))
+
     def test_empty_query_bypasses_older_python_strict_parser(self):
         with patch("postbox_ui.parse_qsl", side_effect=ValueError("legacy strict empty query")) as parser:
             self.assertEqual(ui.parse_params("", {"group"}), {})

@@ -2,7 +2,7 @@
 
 默认打开中文群聊（也可用 `?lang=zh&view=chat`），右上角 English 切换英文版本；`?lang=en&view=chat` 保留英文标签。点击「协作信箱」进入单独的 `view=mailbox` 本地详细页。主群聊只显示真实短文本、明确标注的原文节选以及经过结构识别且与当前信箱状态核对的工作流状态卡；长文和 JSON 通过「查看完整原文」展开，不自动调用模型做摘要。信箱显示实际任务、验收、结果、原始发言及按当前 transcript 生成的角色提示词（非历史提示词记录）。默认群聊未查询原始任务正文或结果。存储数据不会被翻译；语言切换只影响界面文字。
 
-Agent Postbox includes a standard-library browser UI for **human-reviewed** local discussions and task queues. It is independent of the provider roundtable controller and does not launch any model CLI, browser automation, or external API.
+Agent Postbox includes a standard-library browser UI for **human-reviewed** local discussions and task queues. Ordinary launches are model-free and independent of the provider roundtable controller. A separately configured local-only resume action is available; no browser automation or external API is used.
 
 ## Start
 
@@ -43,7 +43,7 @@ The responsive team workspace shows four phases: kickoff, discussion, conclusion
 
 Open a [local offline discussion](local-offline.md) that was run with `--human-questions`. When it reaches `@user`, the chat displays the question and its ID. In read-only or Live view it is visible but not editable. Start the UI with `--write` and pause Live view to enter and explicitly confirm the reply. Both browser and CLI replies use the same question-specific receipt and reject a conflicting or stale answer.
 
-After confirmation the page shows “已回复，待继续” / “Reply recorded; awaiting resume”. Run the original controller command with `--resume` to continue. The UI does not launch any process or model. Ordinary message editing and conclusion controls remain available for manual groups; local-managed groups use only their controller and this confirmation form.
+After confirmation the page shows “已回复，待继续” / “Reply recorded; awaiting resume”. Run the original controller command with `--resume` to continue. Replying does not launch a model; the separately configured resume action below requires its own confirmation. Ordinary message editing and conclusion controls remain available for manual groups; local-managed groups use only their controller and this confirmation form.
 
 ## Security boundaries
 
@@ -51,7 +51,7 @@ This tool is for a **single trusted local OS-user workspace**, not a public serv
 
 - It binds only IPv4 loopback `127.0.0.1`. It rejects any other exact Host header (including localhost aliases), cross-origin POSTs, foreign browser fetch sites, missing/invalid per-server CSRF form tokens, duplicate/unknown form fields and unsupported request paths or encodings. GET never mutates state, and POST is disabled unless `--write` is supplied. Use the exact printed URL; do not add reverse proxies, tunnels, port forwarding or remote bindings.
 - Read mode opens SQLite with `mode=ro` and `query_only=ON`; SQLite may still need access to WAL/shared-memory sidecars. Write mode still uses read-only connections for page rendering and core transactions for specific writes. Only existing explicitly selected mailboxes are accepted. Keep databases on local disk; never synchronize live SQLite over shared/cloud storage.
-- All user-provided page content is escaped. No JavaScript, external fonts/assets, model calls, cookies, or CORS API are used. Claim-token database fields are never queried; obvious embedded PEM private-key blocks and named string credential fields are masked at display time without mutating stored text. This is not a full secret detector: never paste secrets into messages. Response headers deny framing, cross-origin sharing and caching. The same-origin referrer policy withholds referrers from other sites while preserving native same-origin form Origin headers ([Fetch Standard](https://fetch.spec.whatwg.org/#origin-header)). The CSRF token is ephemeral, stored only locally in the server and served in authorized loopback forms, not in URLs, logs, or external requests.
+- All user-provided page content is escaped. No JavaScript, external fonts/assets, online model calls, cookies, or CORS API are used. Claim-token database fields are never queried; obvious embedded PEM private-key blocks and named string credential fields are masked at display time without mutating stored text. This is not a full secret detector: never paste secrets into messages. Response headers deny framing, cross-origin sharing and caching. The same-origin referrer policy withholds referrers from other sites while preserving native same-origin form Origin headers ([Fetch Standard](https://fetch.spec.whatwg.org/#origin-header)). The CSRF token is ephemeral, stored only locally in the server and served in authorized loopback forms, not in URLs, logs, or external requests.
 - The UI enforces bounded body size, fields, page size, client socket timeout and concurrent connections; it is not hardened for arbitrary hostile local processes. Another process running as your OS user may access local files and loopback, so the token is **not** authentication against a malicious local process.
 - The mailbox and browser view are plaintext. Do not put credentials, private datasets or unapproved personal data in it. Stop the UI when not using it; do not expose screenshots or exported role prompts without review.
 - Commands, role descriptions and messages remain untrusted data. No feature executes message text, invokes providers, collects login state, or bypasses provider permission settings. Actual agent turns are outside the UI; you control each one. Conclusions are human-reviewed records, not proof of consensus.
@@ -64,3 +64,5 @@ This tool is for a **single trusted local OS-user workspace**, not a public serv
 - 顶部四步显示已保存的发起、讨论、结论与独立任务信箱；中间用团队消息气泡查看发言和轮次提示，右侧可以生成手动转发提示词、审核并录入 AI 回复。
 - 主持人核对结论后勾选确认、关闭群组。底部可以派发任务、查看状态，派发不会自动执行。
 - 真实数据库默认只读；使用 `--write` 才开启人工修改。只能本机访问，禁止代理或远程转发。这个版本没有自动调用 Codex、DeepSeek、反重力、WorkBuddy 或其他模型的按钮。
+
+For a local discussion that has asked a human question, an operator can enable one explicit resume with a fixed group and local checkpoint fingerprint. See [Resume in the local browser](local-offline.md#resume-in-the-local-browser). Ordinary UI launches remain model-free.
