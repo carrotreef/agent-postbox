@@ -39,6 +39,12 @@ The responsive team workspace shows four phases: kickoff, discussion, conclusion
 
 默认打开最近 30 条群聊消息。点击“实时浏览”，每 5 秒更新消息和任务状态；点击“暂停实时浏览”回到编辑和历史浏览。实时页面仅读本地邮箱，自动刷新不会影响未发送的草稿。
 
+## Local-controller clarification
+
+Open a [local offline discussion](local-offline.md) that was run with `--human-questions`. When it reaches `@user`, the chat displays the question and its ID. In read-only or Live view it is visible but not editable. Start the UI with `--write` and pause Live view to enter and explicitly confirm the reply. Both browser and CLI replies use the same question-specific receipt and reject a conflicting or stale answer.
+
+After confirmation the page shows “已回复，待继续” / “Reply recorded; awaiting resume”. Run the original controller command with `--resume` to continue. The UI does not launch any process or model. Ordinary message editing and conclusion controls remain available for manual groups; local-managed groups use only their controller and this confirmation form.
+
 ## Security boundaries
 
 This tool is for a **single trusted local OS-user workspace**, not a public service, team authentication system or remote access proxy. Participant names are labels, not identity verification.

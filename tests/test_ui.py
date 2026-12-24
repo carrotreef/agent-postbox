@@ -2,6 +2,7 @@ import http.client
 import hashlib
 import json
 import queue
+from concurrent.futures import ThreadPoolExecutor
 import re
 import sqlite3
 import subprocess
@@ -65,6 +66,128 @@ class UITests(unittest.TestCase):
 
     def post(self, endpoint, form, token=None, **kwargs):
         return self.request(endpoint, method="POST", form={"csrf": token or self.token(), **form}, **kwargs)
+
+    def seed_local_question(self, group="local-review"):
+        import local_offline as local
+        settings={"model_sha256":"a"*64,"device":"cpu","output_tokens":80,"timeout_seconds":20}
+        with relay.connect(self.path) as db:
+            return local.run_discussion(db,group,"Synthetic local review","One synthetic task",settings,
+                                        lambda *a:"@user: 请选择方案 <img src=x onerror=alert(1)>?",human_questions=True)["question"]
+
+    def test_local_question_web_reply_utf8_xss_and_no_model_call(self):
+        import local_offline as local
+        question=self.seed_local_question()
+        status,page,_=self.request("/?group=local-review&lang=zh")
+        self.assertEqual(status,200)
+        self.assertIn('action="/human-reply"',page)
+        self.assertIn("等待人工回复",page)
+        self.assertIn("请选择方案 &lt;img src=x",page)
+        self.assertNotIn("<img src=x",page)
+        self.assertIn(f'name="question_id" value="{question["id"]}"',page)
+        self.assertIn(f'name="question_hash" value="{question["hash"]}"',page)
+        self.assertNotIn('action="/post"',page)
+        self.assertNotIn('action="/conclude"',page)
+        token=re.search(r'name="csrf" value="([A-Za-z0-9_-]+)"',page).group(1)
+        live=self.request("/?group=local-review&lang=zh&live=1")[1]
+        self.assertIn("等待人工回复",live)
+        self.assertNotIn('action="/human-reply"',live)
+        form={"group":"local-review","question_id":question["id"],"question_hash":question["hash"],
+              "body":"同意方案 A <script>alert(2)</script>","confirm":"reply-reviewed","lang":"zh","view":"chat"}
+        with patch("local_offline.call_model",side_effect=AssertionError("Web reply must not call model")), \
+             patch("local_offline.run_discussion",side_effect=AssertionError("Web reply must not resume")):
+            response=self.post("/human-reply",form,token=token)
+            self.assertEqual(response[0],303)
+            self.assertIn("group=local-review", response[2]["Location"])
+            self.assertEqual(self.post("/human-reply",form,token=token)[0],303)
+            self.assertEqual(self.post("/human-reply",form|{"body":"different"},token=token)[0],409)
+        answered=self.request("/?group=local-review&lang=zh")[1]
+        self.assertIn("已回复，待继续",answered)
+        self.assertIn("同意方案 A",answered)
+        self.assertIn("&lt;script&gt;",answered)
+        self.assertNotIn("<script>alert(2)</script>",answered)
+        self.assertNotIn('action="/human-reply"',answered)
+        with relay.connect(self.path) as db:
+            rows=relay.group_view(db,"local-review")["events"]
+            replies=[r for r in rows if r["event_id"].startswith("local-reply.")]
+            self.assertEqual(len(replies),1)
+            self.assertEqual(json.loads(replies[0]["body"])["answer"],form["body"])
+            self.assertFalse(relay.get_group(db,"local-review")["closed"])
+            self.assertEqual(sum(r["event_id"].startswith("local-attempt.") for r in rows),1)
+
+    def test_local_question_web_reply_security_and_cross_group(self):
+        q=self.seed_local_question()
+        other=self.seed_local_question("other-local")
+        form={"group":"local-review","question_id":q["id"],"question_hash":q["hash"],
+              "body":"Reviewed answer","confirm":"reply-reviewed"}
+        token=self.token()
+        readonly,thread=self.launch(False)
+        self.addCleanup(self.stop,readonly,thread)
+        page=self.request("/?group=local-review&lang=en",server=readonly)[1]
+        self.assertIn("Awaiting human reply",page)
+        self.assertNotIn('action="/human-reply"',page)
+        self.assertEqual(self.post("/human-reply",form,token=token,server=readonly)[0],405)
+        self.assertEqual(self.post("/human-reply",form,token="x"*43)[0],403)
+        self.assertEqual(self.post("/human-reply",form,token=token,headers={"Origin":"https://evil.example"})[0],403)
+        self.assertEqual(self.post("/human-reply",form|{"confirm":"no"},token=token)[0],400)
+        missing=dict(form); missing.pop("confirm")
+        self.assertEqual(self.post("/human-reply",missing,token=token)[0],400)
+        self.assertEqual(self.post("/human-reply",form|{"group":"other-local"},token=token)[0],409)
+        self.assertEqual(self.post("/human-reply",form|{"question_hash":other["hash"]},token=token)[0],409)
+        self.assertEqual(self.post("/human-reply",form|{"model_path":"not allowed"},token=token)[0],400)
+        with relay.connect(self.path) as db:
+            for group in ("local-review","other-local"):
+                self.assertFalse(any(r["event_id"].startswith("local-reply.") for r in relay.group_view(db,group)["events"]))
+
+    def test_local_question_concurrent_reply_and_server_restart(self):
+        q=self.seed_local_question()
+        form={"group":"local-review","question_id":q["id"],"question_hash":q["hash"],
+              "body":"Reviewed answer","confirm":"reply-reviewed"}
+        token=self.token()
+        def submit(_):
+            return self.post("/human-reply",form,token=token)[0]
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            self.assertEqual(list(pool.map(submit,range(6))),[303]*6)
+        restarted,thread=self.launch(True)
+        self.addCleanup(self.stop,restarted,thread)
+        self.assertIn("已回复，待继续",self.request("/?group=local-review&lang=zh",server=restarted)[1])
+        self.assertEqual(self.post("/human-reply",form,token=token,server=restarted)[0],403)
+        self.assertEqual(self.post("/human-reply",form,token=self.token(restarted),server=restarted)[0],303)
+        with relay.connect(self.path) as db:
+            rows=relay.group_view(db,"local-review")["events"]
+            self.assertEqual(sum(r["event_id"].startswith("local-reply.") for r in rows),1)
+
+    def test_local_managed_web_generic_mutations_and_reserved_ids(self):
+        self.seed_local_question()
+        token=self.token()
+        post={"group":"local-review","author":"solver","event_id":"ordinary","body":"Reviewed","confirm":"reviewed"}
+        close={"group":"local-review","event_id":"ordinary-final","body":"Final","confirm":"close"}
+        self.assertEqual(self.post("/post",post,token=token)[0],409)
+        self.assertEqual(self.post("/conclude",close,token=token)[0],409)
+        self.assertEqual(self.post("/post",post|{"group":"feature-review","event_id":"local-plan-v1"},token=token)[0],400)
+        with relay.connect(self.path) as db:
+            self.assertFalse(relay.get_group(db,"local-review")["closed"])
+            self.assertFalse(any(r["event_id"]=="ordinary" for r in relay.group_view(db,"local-review")["events"]))
+
+    def test_local_plan_race_cannot_admit_generic_ui_post(self):
+        import local_offline as local
+        settings={"model_sha256":"a"*64,"device":"cpu","output_tokens":80,"timeout_seconds":20}
+        with relay.connect(self.path) as db:
+            relay.group_create(db,"race-local","Race","moderator",local.ROLES,"Fixture")
+        original=relay.group_post
+        def race(*args,**kwargs):
+            with relay.connect(self.path) as writer:
+                local.run_discussion(writer,"race-local","Race","Fixture",settings,
+                                     lambda *a:"@user: Which fixture?",resume=True,human_questions=True)
+            return original(*args,**kwargs)
+        form={"group":"race-local","author":"solver","event_id":"late-manual","body":"manual","confirm":"reviewed"}
+        with patch("postbox_ui.relay.group_post",side_effect=race):
+            self.assertIn(self.post("/post",form,token=self.token())[0],(409,503))
+        with relay.connect(self.path) as db:
+            rows=relay.group_view(db,"race-local")["events"]
+            self.assertFalse(any(r["event_id"]=="late-manual" for r in rows))
+            self.assertFalse(db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='prevent_local_managed_post'").fetchone())
+            question=local.question_reference(next(r for r in rows if r["event_id"].startswith("local-question.")))
+            self.assertTrue(local.reply_to_question(db,"race-local",question["id"],question["hash"],"A",confirm=True)["created"])
 
     def test_empty_query_bypasses_older_python_strict_parser(self):
         with patch("postbox_ui.parse_qsl", side_effect=ValueError("legacy strict empty query")) as parser:
