@@ -119,6 +119,36 @@ class UITests(unittest.TestCase):
         mailbox = self.request("/?group=feature-review&lang=en&view=mailbox")[1]
         self.assertIn('class="task-stat pending"><strong>2</strong>', mailbox)
 
+    def test_expired_claim_visible_in_chat_and_mailbox_without_mutation(self):
+        prefix = ui.task_prefix("feature-review")
+        with relay.connect(self.path) as db:
+            relay.send(db, relay.make_envelope(prefix + "expired", "human", "runner-expired", "Synthetic lease"))
+            relay.send(db, relay.make_envelope(prefix + "active", "human", "runner-active", "Synthetic lease"))
+            with patch("agent_relay.time.time", return_value=100.0):
+                expired = relay.claim(db, "runner-expired", "fixture", lease_seconds=1)
+            active = relay.claim(db, "runner-active", "fixture", lease_seconds=86400)
+        for lang, expired_label in (("zh", "租约过期"), ("en", "Lease expired")):
+            with self.subTest(lang=lang):
+                status, chat, _ = self.request(f"/?group=feature-review&lang={lang}&live=1")
+                self.assertEqual(status, 200)
+                self.assertIn(expired_label, chat)
+                self.assertNotIn(expired["token"], chat)
+                status, mailbox, _ = self.request(f"/?group=feature-review&lang={lang}&view=mailbox")
+                self.assertEqual(status, 200)
+                self.assertIn(expired_label, mailbox)
+                self.assertIn('class="task-stat expired"><strong>1</strong>', mailbox)
+                self.assertIn('class="task-stat claimed"><strong>1</strong>', mailbox)
+                self.assertNotIn(expired["token"], mailbox)
+                self.assertNotIn(active["token"], mailbox)
+        with relay.connect(self.path) as db:
+            self.assertEqual(relay.get_row(db, expired["id"])["status"], "claimed")
+            self.assertEqual(relay.get_row(db, expired["id"])["token"], expired["token"])
+            replacement = relay.claim(db, "runner-expired", "new-worker")
+            self.assertEqual(replacement["id"], expired["id"])
+        refreshed = self.request("/?group=feature-review&lang=en&view=mailbox")[1]
+        self.assertIn('class="task-stat expired"><strong>0</strong>', refreshed)
+        self.assertIn('class="task-stat claimed"><strong>2</strong>', refreshed)
+
     def test_workflow_records_render_and_generic_ui_cannot_finalize(self):
         prefix = "wf." + hashlib.sha256(b"workflow-test").hexdigest() + "."
         with relay.connect(self.path) as db:
