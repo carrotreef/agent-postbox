@@ -53,6 +53,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(initial["created"])
         self.assertEqual(len(initial["tasks"]), 2)
         self.assertEqual({t["recipient"] for t in initial["tasks"]}, {"solver", "critic"})
+        self.assertTrue(all(not task["lease_expired"] for task in initial["tasks"]))
+        replay = self.cli("--run", "--dispatch")
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertEqual(json.loads(replay.stdout)["tasks"], initial["tasks"])
+        self.assertFalse(json.loads(replay.stdout)["created"])
         with relay.connect(self.path) as db:
             view = relay.group_view(db, "g")
             self.assertFalse(view["group"]["closed"])
@@ -408,6 +413,66 @@ class WorkflowTests(unittest.TestCase):
                                           sleep=lambda _: self.fail("terminal replay must not sleep"))
             self.assertEqual(again["added"], [])
             self.assertFalse(again["timed_out"])
+
+    def test_lease_recovery_status_watch_and_stale_claim_fencing(self):
+        self._watch_group()
+        with relay.connect(self.path) as db:
+            with patch("agent_relay.time.time", return_value=100.0):
+                old_claim = relay.claim(db, "solver", "old-worker", lease_seconds=10)
+            with patch("workflow.time.time", return_value=109.999):
+                status = workflow._existing(db, "g")
+                solver = next(x for x in status["tasks"] if x["recipient"] == "solver")
+                self.assertEqual(solver["status"], "claimed")
+                self.assertFalse(solver["lease_expired"])
+            with patch("workflow.time.time", return_value=110.0):
+                status = workflow._existing(db, "g")
+                solver = next(x for x in status["tasks"] if x["recipient"] == "solver")
+                self.assertTrue(solver["lease_expired"])
+                self.assertEqual(status["phase"], "working")
+                synced = workflow.sync_status(db, "g")
+                self.assertEqual(synced["expired_claims"], 1)
+                self.assertEqual(synced["added"], [])
+                ticks = [0]
+                watched = workflow.watch_status(db, "g", 1, 1, clock=lambda: ticks[0],
+                    sleep=lambda seconds: ticks.__setitem__(0, ticks[0] + seconds))
+                self.assertTrue(watched["timed_out"])
+                self.assertEqual(watched["expired_claims"], 1)
+                self.assertEqual(watched["pending"], 2)
+                self.assertEqual(watched["added"], [])
+                self.assertNotIn(old_claim["token"], json.dumps(status))
+                with self.assertRaises(relay.RelayError):
+                    relay.finish(db, old_claim["id"], old_claim["token"], "done", "stale result")
+                # Exactly the same deadline predicate as claim().
+                new_claim = relay.claim(db, "solver", "replacement", lease_seconds=10)
+                self.assertEqual(new_claim["id"], old_claim["id"])
+                self.assertNotEqual(new_claim["token"], old_claim["token"])
+                self.assertEqual(new_claim["attempts"], 2)
+                with self.assertRaises(relay.RelayError):
+                    relay.finish(db, old_claim["id"], old_claim["token"], "done", "stale result")
+                self.assertEqual(workflow.sync_status(db, "g")["expired_claims"], 0)
+                relay.finish(db, new_claim["id"], new_claim["token"], "done",
+                             json.dumps({"version":1,"share_in_group":True,"public_summary":"recovered"}))
+                self.assertEqual(workflow.sync_status(db, "g")["added"], ["wf-status.precision.done"])
+                self.assertEqual(workflow.sync_status(db, "g")["added"], [])
+
+    def test_expired_lease_actual_status_and_watch_cli(self):
+        self._watch_group()
+        with relay.connect(self.path) as db:
+            with patch("agent_relay.time.time", return_value=100.0):
+                claimed = relay.claim(db, "solver", "fixture", lease_seconds=1)
+        base = [sys.executable, str(ROOT / "workflow.py"), "--db", str(self.path)]
+        report = subprocess.run(base + ["status", "--group", "g"], capture_output=True, text=True, timeout=5)
+        self.assertEqual(report.returncode, 0, report.stderr)
+        payload = json.loads(report.stdout)
+        self.assertTrue(next(task for task in payload["tasks"] if task["id"] == claimed["id"])["lease_expired"])
+        self.assertNotIn(claimed["token"], report.stdout)
+        report = subprocess.run(base + ["watch", "--group", "g", "--share-results",
+            "--timeout-seconds", "1", "--interval-seconds", "1"], capture_output=True, text=True, timeout=5)
+        self.assertEqual(report.returncode, 3, report.stderr)
+        payload = json.loads(report.stdout)
+        self.assertEqual(payload["expired_claims"], 1)
+        self.assertEqual(payload["terminal"], 0)
+        self.assertNotIn(claimed["token"], report.stdout)
 
     def test_watch_timeout_reports_pending_and_no_duplicate_events(self):
         self._watch_group()

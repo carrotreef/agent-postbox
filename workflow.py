@@ -188,12 +188,15 @@ def _receipt_tasks(db, group, event, expected_fingerprint=None):
     if receipt["task_ids"] != [e["id"] for e in envelopes]:
         raise relay.RelayError("receipt task IDs do not match")
     tasks = []
+    now = time.time()
     for e in envelopes:
         row = relay.get_row(db, e["id"])
         if any(row[k] != e[k] for k in relay.FIELDS):
             raise relay.RelayError("receipt does not match mailbox contents")
         tasks.append({"id": e["id"], "recipient": e["recipient"], "status": row["status"],
-                      "attempts": row["attempts"], "key": e["id"].rsplit(".", 1)[-1]})
+                      "attempts": row["attempts"], "key": e["id"].rsplit(".", 1)[-1],
+                      "lease_expired": (row["status"] == "claimed" and row["lease_until"] is not None
+                                        and row["lease_until"] <= now)})
     return tasks
 
 
@@ -297,6 +300,7 @@ def sync_status(db, group_id):
                                                    "message", body, time.time()))
             added.append(event_id)
         return {"group": group_id, "added": added, "terminal": len(actual),
+                "expired_claims": sum(t["lease_expired"] for t in tasks),
                 "total": len(tasks), "closed": group["closed"]}
 
 
@@ -327,6 +331,7 @@ def watch_status(db, group_id, timeout_seconds, interval_seconds, *, clock=None,
             pending = result["total"] - result["terminal"]
             report = {"group": group_id, "added": added, "terminal": result["terminal"],
                       "total": result["total"], "pending": pending, "closed": result["closed"],
+                      "expired_claims": result["expired_claims"],
                       "timed_out": False}
             if pending == 0:
                 return report
@@ -434,7 +439,7 @@ def dispatch_atomically(db, group_id, expected, moderator, proposal, allowed, li
                       VALUES(?,?,?,?,?,?)""", (group_id, PLAN_EVENT, moderator, "message", body, now))
     return {"group": group_id, "closed": False, "phase": "working", "created": True,
             "tasks": [{"id": e["id"], "recipient": e["recipient"], "status": "pending",
-                       "attempts": 0} for e in envelopes]}
+                       "attempts": 0, "lease_expired": False} for e in envelopes]}
 
 
 def import_plan(db, group_id, raw, allowed, *, confirm=False, review_hash=None):

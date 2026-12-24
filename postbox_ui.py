@@ -12,6 +12,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -24,6 +25,8 @@ import agent_relay as relay
 HOST = "127.0.0.1"
 MAX_FORM = 128 * 1024
 PAGE_SIZE = 30
+# Derived display state only; expired claims are eligible for ordinary claim().
+DISPLAY_STATUS = "CASE WHEN status='claimed' AND lease_until<=? THEN 'expired' ELSE status END"
 CSS = """
 :root{color-scheme:light;font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif;color:#243749;background:#eaf0f4;--ink:#163048;--muted:#607587;--accent:#0d8388;--line:#d6e3e9;--nav:#12334b;--soft:#f4f8fa}
 *{box-sizing:border-box}body{margin:0}a{color:#06767d;text-decoration:none}a:hover{text-decoration:underline}code{overflow-wrap:anywhere;font-size:.86em}button,input,textarea,select{font:inherit}
@@ -52,7 +55,7 @@ h1,h2,h3{line-height:1.25;color:var(--ink);margin:7px 0 11px;overflow-wrap:anywh
 details{border-top:1px solid var(--line);padding-top:13px;margin-top:14px}summary{cursor:pointer;font-weight:680;color:#2e5363;overflow-wrap:anywhere;font-size:13px}
 form{margin:11px 0 3px}label{display:block;font-weight:640;font-size:12px;color:#4a6373;margin:9px 0 4px}input,textarea,select{display:block;width:100%;border:1px solid #cbdde3;background:#fbfdfe;border-radius:8px;padding:9px;color:var(--ink);font-weight:450}textarea{min-height:82px;resize:vertical}input:focus,textarea:focus,select:focus{outline:2px solid #76c4bc;outline-offset:1px;background:#fff}.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}.check{display:flex;align-items:flex-start;gap:8px;font-weight:500}.check input{width:auto;margin-top:4px;accent-color:#087f8c}
 button,.button{display:inline-block;font:680 12px/1.4 system-ui;background:#107e84;border:1px solid #107e84;color:white;padding:10px 13px;border-radius:8px;cursor:pointer}.button.secondary{background:#fff;color:#147780;border-color:#d0e4e7}button:hover,.button:hover{filter:brightness(.95);text-decoration:none}.danger{background:#fff;color:#8c4141;border-color:#d5b5b5}.button:focus-visible,button:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid #4dafaa;outline-offset:2px}
-.task-strip{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:9px;margin:12px 0 15px}.task-stat{border-radius:9px;padding:10px;background:#f3f7f8;border:1px solid #dce8ec}.task-stat strong{display:block;font-size:20px;line-height:1.25;color:#23485c}.task-stat small{font-size:11px;color:var(--muted)}.task-stat.pending{border-bottom:3px solid #d0ac69}.task-stat.claimed{border-bottom:3px solid #83aebb}.task-stat.done{border-bottom:3px solid #65ad92}.task-stat.failed{border-bottom:3px solid #cfa29a}
+.task-strip{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:9px;margin:12px 0 15px}.task-stat{border-radius:9px;padding:10px;background:#f3f7f8;border:1px solid #dce8ec}.task-stat strong{display:block;font-size:20px;line-height:1.25;color:#23485c}.task-stat small{font-size:11px;color:var(--muted)}.task-stat.pending{border-bottom:3px solid #d0ac69}.task-stat.claimed{border-bottom:3px solid #83aebb}.task-stat.expired{border-bottom:3px solid #dc8958}.task-stat.done{border-bottom:3px solid #65ad92}.task-stat.failed{border-bottom:3px solid #cfa29a}
 .task{padding:12px;margin:8px 0;border:1px solid var(--line);border-radius:10px;overflow-wrap:anywhere;background:#fbfdfe}.task strong{overflow-wrap:anywhere;color:#23485c}.task p{white-space:pre-wrap;margin:7px 0 3px;font-size:13px}.taskmeta{display:flex;justify-content:space-between;align-items:center;gap:8px}.task-route{display:flex;align-items:center;gap:7px;font-size:11px;color:#55717d;flex-wrap:wrap;margin:5px 0}.task-route strong{font-weight:660}.task-result{padding:7px 9px;background:#edf5f3;border-radius:6px}
 .pager{display:flex;gap:12px;flex-wrap:wrap;margin-top:15px;font-weight:650;font-size:12px}.spacer{height:10px}footer{color:#718591;font-size:11px;margin:10px 0 20px}
 @media(max-width:1080px){.contentgrid{grid-template-columns:1fr;gap:0}.wrapper{grid-template-columns:minmax(190px,230px) minmax(0,1fr);padding:15px;gap:14px}.sidebar{position:static;max-height:none}.flow{grid-template-columns:repeat(2,minmax(0,1fr))}}
@@ -419,7 +422,8 @@ def render_progress(group, stats, task_counts, linked_counts, lang):
     contributions = stats.get("message", 0)
     closed = bool(group["closed"])
     counts = linked_counts if linked_counts else task_counts
-    waiting = counts.get("pending", 0) + counts.get("claimed", 0)
+    expired = counts.get("expired", 0)
+    waiting = counts.get("pending", 0) + counts.get("claimed", 0) + expired
     steps = [
         ("complete", "01", t(lang, "发起", "Kickoff"), t(lang, "已记录任务", "Kickoff recorded")),
         ("complete" if closed and contributions else "active" if contributions else "waiting",
@@ -432,6 +436,9 @@ def render_progress(group, stats, task_counts, linked_counts, lang):
     note = (t(lang, f"按稳定任务 ID 匹配：{counts.get('done', 0)} 完成，{counts.get('failed', 0)} 失败；不代表在线状态。",
               f"Stable workflow-ID match: {counts.get('done', 0)} done, {counts.get('failed', 0)} failed; not online activity.")
             if linked_counts else t(lang, "独立信箱（所有群组）；不是实时在线状态。", "The task mailbox is independent of this group; not online activity."))
+    if expired:
+        note += " " + t(lang, f"租约过期 {expired} 项，可由对应角色重新领取。",
+                       f"Lease expired: {expired} task(s), reclaimable by the assigned recipient.")
     return ('<div class="chat-progress"><section class="panel flow-panel"><div class="flow-title"><h2>'
             + t(lang, "发起 → 讨论 → 结论 → 分工", "Kickoff → Discuss → Review → Dispatch")
             + f'</h2></div><ol class="flow">{cards}</ol><p class="flow-note">{esc(note)}</p></section></div>')
@@ -536,8 +543,9 @@ def render_task(task, lang):
     if task["result"] is not None:
         body += '<div class="task-result"><strong>' + t(lang, "实际结果（本地）", "Actual result (local)") + '</strong><pre class="raw-text">' + esc(mask_display(task["result"])) + '</pre></div>'
     status_text = {"pending": t(lang, "待领取", "Pending"), "claimed": t(lang, "已领取", "Claimed"),
+                   "expired": t(lang, "租约过期 · 可重领", "Lease expired · reclaimable"),
                    "done": t(lang, "已完成", "Done"), "failed": t(lang, "失败", "Failed")}.get(task["status"], task["status"])
-    css = {"pending": "alert", "claimed": "alert", "done": "open", "failed": "alert"}.get(task["status"], "")
+    css = {"pending": "alert", "claimed": "alert", "expired": "alert", "done": "open", "failed": "alert"}.get(task["status"], "")
     return (f'<article class="task"><div class="taskmeta"><strong>{esc(task["id"])}</strong><span class="tag {css}">{esc(status_text)}</span></div>'
             f'<div class="task-route"><strong>{esc(task["sender"])}</strong> → <strong>{esc(task["recipient"])}</strong><span>· '
             + t(lang, f"{task['attempts']} 次领取", f"{task['attempts']} attempt(s)") + f' · {esc(stamp(task["created_at"]))}</span></div>' + body + '</article>')
@@ -551,7 +559,7 @@ def render_mailbox(g, snapshot, rows, counts, page, token, writable, lang, after
              + t(lang, "这里保存真实任务、验收标准、结果及原始发言。仅供受信任本机用户查看。", "Actual tasks, acceptance criteria, results and original turns for the trusted local user.") + '</p></section>')
     task_summary = "".join(f'<div class="task-stat {status}"><strong>{counts.get(status, 0)}</strong><small>{esc(label)}</small></div>' for status,label in
                            (("pending", t(lang, "待领", "Pending")), ("claimed", t(lang, "已领", "Claimed")),
-                            ("done", t(lang, "完成", "Done")), ("failed", t(lang, "失败", "Failed"))))
+                            ("expired", t(lang, "租约过期", "Lease expired")), ("done", t(lang, "完成", "Done")), ("failed", t(lang, "失败", "Failed"))))
     tasks = ('<section class="panel"><div class="eyebrow">' + t(lang, "本地任务状态", "Local task state") + '</div><h2>'
              + t(lang, "任务详情与验收", "Task details & acceptance") + '</h2><div class="task-strip">' + task_summary + '</div>')
     if snapshot and snapshot["linked_tasks"]:
@@ -611,6 +619,7 @@ def render_page(server, query):
         raise RequestError(400, "Open the mailbox for a selected group to prepare a prompt.")
     with readonly(server.path) as db:
         db.execute("BEGIN")
+        now = time.time()
         groups = [dict(r) for r in db.execute("SELECT id,topic,closed FROM groups ORDER BY created_at DESC,id LIMIT 101")]
         total = len(groups) > 100
         groups = groups[:100]
@@ -643,20 +652,21 @@ def render_page(server, query):
                 "SELECT id,recipient,status FROM messages WHERE substr(id,1,?)=? ORDER BY id LIMIT 100",
                 (len(prefix), prefix))}
             snapshot["linked_counts"] = {r["status"]: r["count"] for r in db.execute(
-                "SELECT status, COUNT(*) AS count FROM messages WHERE substr(id,1,?)=? GROUP BY status",
-                (len(prefix), prefix))}
+                f"SELECT {DISPLAY_STATUS} AS status, COUNT(*) AS count FROM messages WHERE substr(id,1,?)=? GROUP BY {DISPLAY_STATUS}",
+                (now, len(prefix), prefix, now))}
             # Chat only queries status counts, not raw task bodies or results.
             if view == "mailbox":
                 snapshot["linked_tasks"] = [dict(r) for r in db.execute(
-                    """SELECT id,sender,recipient,body,status,result,attempts,created_at FROM messages
-                       WHERE substr(id,1,?)=? ORDER BY created_at,id LIMIT 13""", (len(prefix), prefix))]
-        task_counts = {r["status"]: r["count"] for r in db.execute("SELECT status, COUNT(*) AS count FROM messages GROUP BY status")}
+                    f"""SELECT id,sender,recipient,body,{DISPLAY_STATUS} AS status,result,attempts,created_at FROM messages
+                       WHERE substr(id,1,?)=? ORDER BY created_at,id LIMIT 13""", (now, len(prefix), prefix))]
+        task_counts = {r["status"]: r["count"] for r in db.execute(
+            f"SELECT {DISPLAY_STATUS} AS status, COUNT(*) AS count FROM messages GROUP BY {DISPLAY_STATUS}", (now, now))}
         rows = []
         if view == "mailbox":
             # Never SELECT lease tokens.
             rows = [dict(r) for r in db.execute(
-                """SELECT id,sender,recipient,body,status,result,attempts,created_at FROM messages
-                   ORDER BY created_at DESC,id LIMIT ? OFFSET ?""", (PAGE_SIZE + 1, page * PAGE_SIZE))]
+                f"""SELECT id,sender,recipient,body,{DISPLAY_STATUS} AS status,result,attempts,created_at FROM messages
+                   ORDER BY created_at DESC,id LIMIT ? OFFSET ?""", (now, PAGE_SIZE + 1, page * PAGE_SIZE))]
     prompt = None
     if participant is not None:
         with readonly(server.path) as db:
