@@ -96,6 +96,70 @@ class GroupTests(unittest.TestCase):
         self.assertIn("Content-Security-Policy", output)
         self.assertIn("LOCAL SNAPSHOT", output)
 
+    def test_group_html_long_closed_export_keeps_final_conclusion(self):
+        self.create(topic="Topic <script>not code</script>", body="KICKOFF <img src=x>")
+        for i in range(125):
+            self.post(f"seq-{i}", body=f"TURN-{i:03d} </article>")
+        relay.group_post(self.db, "review", "final", "human", "FINAL <script>conclusion</script>", conclude=True)
+        # Mailbox content and completion claim are not group events.
+        relay.send(self.db, relay.make_envelope("job", "human", "runner", "PRIVATE_TASK_ONLY"))
+        claim = relay.claim(self.db, "runner", "worker")
+        relay.finish(self.db, "job", claim["token"], "done", "PRIVATE_RESULT_ONLY")
+        full = relay.group_html(self.db, "review")
+        self.assertEqual(full.count('<article class='), 127)
+        self.assertNotIn("Transcript truncated", full)
+        self.assertIn("TURN-000", full)
+        self.assertIn("TURN-124", full)
+        self.assertIn("FINAL &lt;script&gt;conclusion&lt;/script&gt;", full)
+        self.assertNotIn("<script>", full)
+        self.assertNotIn("<img src=x", full)
+        self.assertNotIn("PRIVATE_TASK_ONLY", full)
+        self.assertNotIn("PRIVATE_RESULT_ONLY", full)
+        self.assertNotIn(claim["token"], full)
+        for limit, omitted in ((1, 126), (2, 125), (3, 124), (100, 27)):
+            with self.subTest(limit=limit):
+                excerpt = relay.group_html(self.db, "review", limit=limit)
+                self.assertEqual(excerpt.count('<article class='), limit)
+                self.assertIn("FINAL &lt;script&gt;conclusion&lt;/script&gt;", excerpt)
+                self.assertIn(f"{omitted} event(s) omitted", excerpt)
+                self.assertLess(excerpt.index("Transcript truncated"), excerpt.index('<article class='))
+                if limit > 1:
+                    self.assertIn("KICKOFF &lt;img src=x&gt;", excerpt)
+        script = str(Path(relay.__file__).resolve())
+        result = subprocess.run([sys.executable, script, "--db", str(self.path), "group-html", "review"],
+                                capture_output=True, encoding="utf-8", timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count('<article class='), 127)
+        self.assertIn("FINAL &lt;script&gt;conclusion&lt;/script&gt;", result.stdout)
+
+    def test_group_html_open_and_limit_bounds(self):
+        self.create(body="kickoff")
+        self.post("old", body="older")
+        self.post("latest", body="newest")
+        result = relay.group_html(self.db, "review", limit=2)
+        self.assertIn("kickoff", result)
+        self.assertIn("newest", result)
+        self.assertNotIn("older</p>", result)
+        self.assertIn("1 event(s) omitted", result)
+        for bad in (0, 1001, True):
+            with self.subTest(bad=bad), self.assertRaises(relay.RelayError):
+                relay.group_html(self.db, "review", limit=bad)
+
+    def test_group_html_default_cap_preserves_conclusion_beyond_1000(self):
+        self.create(body="START")
+        # Insert deterministic group events inside one transaction for a large fixture.
+        with relay.write(self.db):
+            self.db.executemany("""INSERT INTO group_events(group_id,event_id,author,kind,body,created_at)
+                VALUES('review',?,'solver','message',?,100.0)""",
+                ((f"event-{i}", f"TURN-{i:04d}") for i in range(1005)))
+        relay.group_post(self.db, "review", "last", "human", "FINAL", conclude=True)
+        output = relay.group_html(self.db, "review")
+        self.assertEqual(output.count('<article class='), 1000)
+        self.assertIn("7 event(s) omitted", output)
+        self.assertIn("START</p>", output)
+        self.assertNotIn("TURN-0000</p>", output)
+        self.assertIn("FINAL</p>", output)
+
     def test_parallel_posts_ordered(self):
         self.create()
         script = str(Path(relay.__file__).resolve())

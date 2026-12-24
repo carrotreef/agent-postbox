@@ -93,6 +93,109 @@ class RelayTests(unittest.TestCase):
             relay.finish(self.db, job["id"], job["token"], "done", "wrong")
         self.assertIsNone(self.claim())
 
+    def test_finish_exact_replay_for_done_and_failed(self):
+        for outcome in ("done", "failed"):
+            with self.subTest(outcome=outcome):
+                self.enqueue(outcome)
+                with patch("agent_relay.time.time", return_value=100.0):
+                    job = self.claim()
+                with patch("agent_relay.time.time", return_value=101.0):
+                    first = relay.finish(self.db, job["id"], job["token"], outcome, "same result")
+                with relay.connect(self.path) as reopened:
+                    with patch("agent_relay.time.time", return_value=200.0):
+                        replay = relay.finish(reopened, job["id"], job["token"], outcome, "same result")
+                    self.assertTrue(first["created"])
+                    self.assertFalse(replay["created"])
+                    self.assertEqual(first | {"created": False}, replay)
+                    self.assertIsNone(relay.get_row(reopened, job["id"])["token"])
+                    receipt = reopened.execute("SELECT token_hash FROM completion_receipts WHERE message_id=?", (job["id"],)).fetchone()[0]
+                    self.assertRegex(receipt, r"^[0-9a-f]{64}$")
+                    self.assertNotEqual(receipt, job["token"])
+                    for payload in (first, replay, relay.public(relay.get_row(reopened, job["id"])),
+                                    relay.inbox(reopened, "runner"), relay.export_message(reopened, job["id"])):
+                        self.assertNotIn(job["token"], json.dumps(payload))
+                        self.assertNotIn(receipt, json.dumps(payload))
+                    for tok, state, result in ((job["token"], "failed" if outcome == "done" else "done", "same result"),
+                                               (job["token"], outcome, "different"),
+                                               ("x" * 43, outcome, "same result")):
+                        with self.assertRaises(relay.RelayError):
+                            relay.finish(reopened, job["id"], tok, state, result)
+
+    def test_finish_replay_fences_previous_and_other_task_claim(self):
+        self.enqueue("reclaim")
+        self.enqueue("different")
+        with patch("agent_relay.time.time", return_value=100):
+            stale = self.claim(seconds=5)
+        with patch("agent_relay.time.time", return_value=105):
+            current = self.claim("worker-new")
+            different = self.claim("worker-other")
+            first = relay.finish(self.db, current["id"], current["token"], "done", "same result")
+            self.assertTrue(first["created"])
+            for token in (stale["token"], different["token"]):
+                with self.assertRaises(relay.RelayError):
+                    relay.finish(self.db, current["id"], token, "done", "same result")
+            with self.assertRaises(relay.RelayError):
+                relay.finish(self.db, different["id"], current["token"], "done", "same result")
+            self.assertFalse(relay.finish(self.db, current["id"], current["token"], "done", "same result")["created"])
+            self.assertEqual(relay.get_row(self.db, different["id"])["status"], "claimed")
+
+    def test_concurrent_cli_finish_replays_only_one_write(self):
+        self.enqueue()
+        job = self.claim(seconds=30)
+        script = str(Path(relay.__file__).resolve())
+        args = [sys.executable, script, "--db", str(self.path), "done", job["id"],
+                "--token=" + job["token"], "--result", "same result"]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            replies = list(pool.map(lambda _: subprocess.run(args, capture_output=True,
+                                        text=True, timeout=20), range(8)))
+        self.assertEqual([p.returncode for p in replies], [0] * 8)
+        rows = [json.loads(p.stdout) for p in replies]
+        self.assertEqual(sum(row["created"] for row in rows), 1)
+        self.assertEqual(len({row["updated_at"] for row in rows}), 1)
+        self.assertEqual(len(self.db.execute("SELECT * FROM completion_receipts").fetchall()), 1)
+        self.assertNotIn(job["token"], json.dumps(rows))
+
+    def test_receipt_and_terminal_state_rollback_together(self):
+        self.enqueue()
+        job = self.claim()
+        self.db.execute("""CREATE TEMP TRIGGER reject_completion BEFORE INSERT ON completion_receipts
+            BEGIN SELECT RAISE(ABORT, 'fixture'); END""")
+        with self.assertRaises(sqlite3.Error):
+            relay.finish(self.db, job["id"], job["token"], "done", "same result")
+        row = relay.get_row(self.db, job["id"])
+        self.assertEqual((row["status"], row["token"], row["result"]), ("claimed", job["token"], None))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM completion_receipts").fetchone()[0], 0)
+        self.db.execute("DROP TRIGGER reject_completion")
+        self.assertTrue(relay.finish(self.db, job["id"], job["token"], "done", "same result")["created"])
+
+    def test_v1_migration_preserves_records_and_active_claims_concurrently(self):
+        self.enqueue("legacy")
+        legacy = self.claim(seconds=300)
+        relay.finish(self.db, legacy["id"], legacy["token"], "done", "legacy result")
+        self.enqueue("active")
+        active = self.claim(seconds=300)
+        # Reconstruct the original v1 schema/state (no receipts; terminal tokens cleared).
+        self.db.execute("DROP TABLE IF EXISTS completion_receipts")
+        self.db.execute("PRAGMA user_version=1")
+        from postbox_ui import readonly
+        with readonly(self.path) as observer:
+            self.assertEqual(observer.execute("PRAGMA user_version").fetchone()[0], 1)
+        def finish_one(_):
+            with relay.connect(self.path) as db:
+                return relay.finish(db, active["id"], active["token"], "done", "same result")
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(finish_one, range(6)))
+        self.assertEqual(sum(r["created"] for r in results), 1)
+        with relay.connect(self.path) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(relay.get_row(db, legacy["id"])["result"], "legacy result")
+            with self.assertRaises(relay.RelayError):
+                relay.finish(db, legacy["id"], legacy["token"], "done", "legacy result")
+            self.assertEqual(relay.get_row(db, active["id"])["attempts"], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM completion_receipts").fetchone()[0], 1)
+        with readonly(self.path) as observer:
+            self.assertEqual(observer.execute("PRAGMA user_version").fetchone()[0], 2)
+
     def test_recipient_filter_and_fifo(self):
         self.enqueue("first")
         self.enqueue("other", recipient="reviewer")

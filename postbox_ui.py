@@ -148,7 +148,8 @@ def readonly(path):
     try:
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA trusted_schema=OFF")
-        if db.execute("PRAGMA user_version").fetchone()[0] != 1 or db.execute("PRAGMA application_id").fetchone()[0] != 1095912537:
+        if (db.execute("PRAGMA user_version").fetchone()[0] not in (1, relay.SCHEMA_VERSION)
+                or db.execute("PRAGMA application_id").fetchone()[0] != 1095912537):
             raise relay.RelayError("not an initialized Agent Postbox mailbox")
         if db.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
             raise relay.RelayError("mailbox must use WAL")
