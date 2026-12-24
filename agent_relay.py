@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import re
@@ -17,6 +18,8 @@ from pathlib import Path
 VERSION = "0.1.0"
 MAX_TEXT = 16384
 MAX_ENVELOPE = 128 * 1024
+SCHEMA_VERSION = 2
+HTML_EVENT_LIMIT = 1000
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
 FIELDS = ("id", "sender", "recipient", "body", "reply_to")
 STATUSES = ("pending", "claimed", "done", "failed")
@@ -70,7 +73,13 @@ def unique_pairs(pairs):
     return result
 
 
-SCHEMA = """
+COMPLETION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS completion_receipts (
+    message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL
+);
+"""
+SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS messages (
     id TEXT PRIMARY KEY,
     sender TEXT NOT NULL,
@@ -87,6 +96,7 @@ CREATE TABLE IF NOT EXISTS messages (
     attempts INTEGER NOT NULL DEFAULT 0,
     result TEXT
 );
+{COMPLETION_SCHEMA}
 CREATE TABLE IF NOT EXISTS groups (
     id TEXT PRIMARY KEY,
     topic TEXT NOT NULL,
@@ -109,7 +119,7 @@ CREATE INDEX IF NOT EXISTS group_events_order ON group_events(group_id,seq);
 CREATE INDEX IF NOT EXISTS messages_recipient
     ON messages (recipient, status, created_at, id);
 PRAGMA application_id = 1095912537;
-PRAGMA user_version = 1;
+PRAGMA user_version = {SCHEMA_VERSION};
 """
 
 
@@ -138,12 +148,25 @@ def connect(path, *, initialize=False):
             db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nCOMMIT;")
             version = db.execute("PRAGMA user_version").fetchone()[0]
             app_id = db.execute("PRAGMA application_id").fetchone()[0]
-        if version != 1 or app_id != 1095912537:
-            raise RelayError("database is not an initialized Agent Relay v1 mailbox")
+        if version not in (1, SCHEMA_VERSION) or app_id != 1095912537:
+            raise RelayError("database is not a supported Agent Relay mailbox")
         if db.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
             raise RelayError("database is not in WAL mode")
         db.execute("SELECT id, status, token FROM messages LIMIT 0")
         db.execute("SELECT id, moderator, closed FROM groups LIMIT 0")
+        if version == 1:
+            # Serialize concurrent first opens, and preserve all legacy records.
+            # Previously completed tokens were erased, so no receipt can be made.
+            with write(db):
+                current = db.execute("PRAGMA user_version").fetchone()[0]
+                if current == 1:
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='completion_receipts'").fetchone():
+                        raise RelayError("unexpected completion receipt table in v1 mailbox")
+                    db.execute(COMPLETION_SCHEMA)
+                    db.execute(f"PRAGMA user_version={SCHEMA_VERSION:d}")
+                elif current != SCHEMA_VERSION:
+                    raise RelayError("unsupported mailbox schema during migration")
+        db.execute("SELECT message_id, token_hash FROM completion_receipts LIMIT 0")
         yield db
     finally:
         db.close()
@@ -268,14 +291,30 @@ def finish(db, message_id, token, status, result):
     if status not in ("done", "failed"):
         raise RelayError("finish status must be done or failed")
     check_text(result, "result")
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+        raise RelayError("claim token is invalid, replaced, expired, or already completed")
+    check_id(message_id, "id")
+    # The 256-bit random claim token is hashed with its task ID. Receipts
+    # stay in a separate table and are never returned by message reads.
+    token_hash = hashlib.sha256((message_id + "\0" + token).encode("ascii")).hexdigest()
     with write(db):
+        row = get_row(db, message_id)
+        if row["status"] in ("done", "failed"):
+            receipt = db.execute("SELECT token_hash FROM completion_receipts WHERE message_id=?",
+                                 (message_id,)).fetchone()
+            if (receipt is not None and secrets.compare_digest(receipt["token_hash"], token_hash)
+                    and row["status"] == status and row["result"] == result):
+                return public(row) | {"created": False}
+            raise RelayError("claim token is invalid, replaced, expired, or already completed differently")
         _, now = require_claim(db, message_id, token)
         db.execute(
             """UPDATE messages SET status=?, result=?, token=NULL,
                lease_until=NULL, updated_at=? WHERE id=?""",
             (status, result, now, message_id),
         )
-        return public(get_row(db, message_id))
+        db.execute("INSERT INTO completion_receipts(message_id, token_hash) VALUES(?,?)",
+                   (message_id, token_hash))
+        return public(get_row(db, message_id)) | {"created": True}
 
 
 def export_message(db, message_id):
@@ -427,18 +466,41 @@ def _group_prompt(db, group_id, participant, limit):
     return {"prompt": prompt, "context": context}
 
 
-def group_html(db, group_id, limit=100):
-    """Static, script-free transcript. Escape all user-provided strings."""
-    data = group_view(db, group_id, limit=limit)
-    g = data["group"]
+def group_html(db, group_id, limit=HTML_EVENT_LIMIT):
+    """Bounded, static transcript retaining the conclusion and kickoff if space permits."""
+    if type(limit) is not int or not 1 <= limit <= HTML_EVENT_LIMIT:
+        raise RelayError(f"limit must be 1-{HTML_EVENT_LIMIT}")
+    db.execute("BEGIN")
+    try:
+        g = get_group(db, group_id)
+        total = db.execute("SELECT count(*) FROM group_events WHERE group_id=?", (group_id,)).fetchone()[0]
+        if total <= limit:
+            events = list(db.execute("SELECT * FROM group_events WHERE group_id=? ORDER BY seq", (group_id,)))
+        else:
+            # Preserve the earliest kickoff and newest events, never exceeding
+            # the requested limit. A concluded group ends with its conclusion.
+            events = []
+            tail = limit
+            if limit > 1:
+                events.append(db.execute("SELECT * FROM group_events WHERE group_id=? ORDER BY seq LIMIT 1",
+                                         (group_id,)).fetchone())
+                tail -= 1
+            events.extend(reversed(list(db.execute(
+                "SELECT * FROM group_events WHERE group_id=? ORDER BY seq DESC LIMIT ?",
+                (group_id, tail)))))
+    finally:
+        db.execute("ROLLBACK")
     esc = html.escape
     people = "".join(f"<li>{esc(name)} <small>{esc(role)}</small></li>" for name, role in g["members"].items())
     cards = "".join(
         f'<article class="{event["kind"]}"><header>#{event["seq"]} · {esc(event["author"])} '
         f'<small>{esc(event["kind"])}</small></header><p>{esc(event["body"])}</p></article>'
-        for event in data["events"]
+        for event in events
     )
-    warning = "<p>Transcript truncated; use group-view pagination for remaining events.</p>" if data["has_more"] else ""
+    omitted = total - len(events)
+    warning = (f'<p role="status"><strong>Transcript truncated: {omitted} event(s) omitted.</strong> '
+               'Showing the most recent events and kickoff when space permits; use group-view pagination '
+               'for remaining events.</p>' if omitted else "")
     state = "Concluded" if g["closed"] else "Open"
     return f"""<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -511,7 +573,7 @@ def parser():
     r.add_argument("--token", required=True, help="claim token; prefer --token=TOKEN")
     r.add_argument("--lease", type=int, default=300)
     for status in ("done", "failed"):
-        f = commands.add_parser(status, help="finish a live claim")
+        f = commands.add_parser(status, help="finish a live claim or replay its exact completion")
         f.add_argument("id")
         f.add_argument("--token", required=True, help="claim token; prefer --token=TOKEN")
         rr = f.add_mutually_exclusive_group(required=True)
@@ -549,7 +611,8 @@ def parser():
     prompt.add_argument("--plain", action="store_true", help="print just the copy/paste prompt instead of JSON")
     gh = commands.add_parser("group-html", help="export a static HTML transcript (no server)")
     gh.add_argument("group")
-    gh.add_argument("--limit", type=int, default=100)
+    gh.add_argument("--limit", type=int, default=HTML_EVENT_LIMIT,
+                    help="maximum exported events (default: 1000); preserve kickoff and recent events when truncated")
     commands.add_parser("group-list", help="list discussions")
     return p
 
@@ -560,7 +623,7 @@ def main(argv=None):
         with connect(args.db, initialize=args.command == "init") as db:
             cmd = args.command
             if cmd == "init":
-                value = {"initialized": True, "version": 1}
+                value = {"initialized": True, "version": SCHEMA_VERSION}
             elif cmd == "send":
                 body = args.body if args.body is not None else read_bounded(args.body_file, MAX_TEXT)
                 value = send(db, make_envelope(args.message_id or str(uuid.uuid4()), args.sender,

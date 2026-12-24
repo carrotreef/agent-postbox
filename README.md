@@ -132,7 +132,7 @@ Integration tests cover deterministic local adapter subprocesses. Provider integ
 | `group-view GROUP [--after N] [--limit 100]` | Read ordered events; `next_after` and `has_more` paginate. |
 | `group-prompt GROUP --for NAME [--plain]` | Build a role-specific prompt for manual transfer to an AI. |
 | `group-conclude GROUP --from MODERATOR --id TURN --body TEXT` | Record final conclusion and close the discussion. |
-| `group-html GROUP` | Export static, escaped HTML snapshot to stdout. |
+| `group-html GROUP [--limit 1000]` | Export static, escaped HTML to stdout; keep kickoff and recent events if truncated, including the final conclusion. |
 | `group-list` | List discussions and roles. |
 
 Group messages and kickoff also accept `--body-file PATH`. The v1 groups operate on a local database, not on synchronized cross-host state. The portable task envelope described below is for individual mailbox messages only.
@@ -152,6 +152,10 @@ python agent_relay.py --db relay.sqlite3 done unit-001 --token=TOKEN --result "A
 python agent_relay.py --db relay.sqlite3 show unit-001
 ```
 
+The completion response includes `created: true` on the first write. Retry the same task ID, original token, status and exact result after a lost response; an identical retry returns `created: false` without changing the stored result or timestamps. Conflicting status/result, expired or replaced claims, and cross-task tokens are rejected. The receipt retains a task-bound SHA-256 digest, not the completed token.
+
+The database schema upgrades from v1 to v2 on first open by the mailbox CLI. Back up the closed local database and update all mailbox clients together; old v1 clients must not write v2 mailboxes. Existing messages, groups and active claims are preserved. Previously completed v1 tasks have no recoverable completion receipt, so their old completion commands cannot be replayed.
+
 Example final fields (timestamps omitted):
 
 ```json
@@ -160,6 +164,7 @@ Example final fields (timestamps omitted):
   "sender": "planner",
   "recipient": "runner",
   "status": "done",
+  "created": true,
   "attempts": 1,
   "result": "All authorized tests passed"
 }
@@ -197,8 +202,8 @@ All commands accept `--db PATH` **before** the command name. The default is `age
 | `inbox --to NAME [--status pending] [--limit 50]` | List messages, oldest first, including any status by default. A claimed task may have an expired lease. |
 | `claim --to NAME --worker NAME --lease 300` | Atomically take the next pending/expired message. Lease duration in seconds. |
 | `renew ID --token=TOKEN --lease 300` | Reset a live lease to now plus duration. |
-| `done ID --token=TOKEN --result TEXT` | Record completion. |
-| `failed ID --token=TOKEN --result TEXT` | Record failure. Terminal status; send a new ID for a deliberate retry. |
+| `done ID --token=TOKEN --result TEXT` | Record completion; exact receipt replay succeeds without rewriting. |
+| `failed ID --token=TOKEN --result TEXT` | Record terminal failure; exact receipt replay succeeds. Use a new ID to intentionally run again. |
 | `show ID` | Read message and status without revealing claim token. |
 | `export ID` | Print just the immutable versioned envelope (no result, lease, or login state). |
 | `import FILE` | Receive one JSON envelope, deduplicated by ID. |
@@ -246,7 +251,7 @@ PowerShell users can pipe JSON to `Set-Content -Encoding utf8NoBOM unit-001.json
 
 Agent Postbox 是本地 AI 群组讨论 + 协作信箱，不需要模型 API Key，不修改模型配置。运行 `python postbox_ui.py --demo --write` 即可体验本地网页群聊（合成示例、不调用模型），详见[本地界面使用说明](docs/local-ui.md)。
 
-群组讨论：人类用 `group-create` 发起任务、分配 solver（方案）、critic（审查）等角色；AI 用 `group-view` 看上下文、用 `group-post` 发言。每次发言带唯一 ID，可以安全重试。主持人用 `group-conclude` 记录结论；用 `group-html` 导出本地网页查看完整记录（默认最多 100 条）。没有终端权限的网页 AI 可用 `group-prompt --plain` 获得复制粘贴的提示词，人工转贴回复。已有登录的本地 AI CLI 仅人工监督、逐次转发；自动讨论须独立验证官方状态适配器。本地工具本身不管理模型 API Key，不保证第三方免费额度。
+群组讨论：人类用 `group-create` 发起任务、分配 solver（方案）、critic（审查）等角色；AI 用 `group-view` 看上下文、用 `group-post` 发言。每次发言带唯一 ID，可以安全重试。主持人用 `group-conclude` 记录结论；用 `group-html` 导出本地网页查看完整记录（默认最多 1000 条；超出时保留首条与最新记录，结论不丢失，顶部提示省略数量）。没有终端权限的网页 AI 可用 `group-prompt --plain` 获得复制粘贴的提示词，人工转贴回复。已有登录的本地 AI CLI 仅人工监督、逐次转发；自动讨论须独立验证官方状态适配器。本地工具本身不管理模型 API Key，不保证第三方免费额度。
 
 任务交接模式：
 
