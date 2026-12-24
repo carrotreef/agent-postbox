@@ -21,6 +21,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import agent_relay as relay
+import local_offline as local
 
 HOST = "127.0.0.1"
 MAX_FORM = 128 * 1024
@@ -451,6 +452,63 @@ def group_roles(g, lang):
                    + '</small></div></li>' for name, role in g["members"].items())
 
 
+def local_question_view(db, group):
+    if not db.execute("SELECT 1 FROM group_events WHERE group_id=? AND event_id=?",
+                      (group["id"], local.PLAN_ID)).fetchone():
+        return None
+    try:
+        rows = local.snapshot(db, group["id"])
+        enabled = local.read_plan(group, rows)
+        step = local.next_turn(rows, human_questions=enabled)
+        if isinstance(step, dict) and not group["closed"]:
+            return {"state": "waiting", "question": step["question"]}
+        if not group["closed"] and rows[-1]["event_id"].startswith("local-reply."):
+            return {"state": "answered"}
+        if step is None and group["closed"]:
+            return {"state": "closed"}
+    except relay.RelayError:
+        # A live in-flight turn or conflicting record needs controller review.
+        pass
+    return {"state": "managed"}
+
+
+def render_local_controls(group, state, token, writable, lang, live):
+    section = '<section class="chat-controls">'
+    if state["state"] == "waiting":
+        q = state["question"]
+        section += ('<h2><span class="tag alert">@user</span> ' + t(lang, "等待人工回复", "Awaiting human reply") + '</h2>'
+                    + '<p><strong>' + esc(q["author"]) + '</strong></p><pre class="raw-text">'
+                    + esc(mask_display(q["body"])) + '</pre><p class="muted">'
+                    + t(lang, "问题 ID：", "Question ID: ") + esc(q["id"]) + '</p>')
+        if writable and not live:
+            section += (form_start("human-reply", token, group["id"], lang=lang, view="chat")
+                        + hidden("question_id", q["id"]) + hidden("question_hash", q["hash"])
+                        + '<label>' + t(lang, "已审核的任务信息（最多 1024 字节）", "Reviewed task information (1024 bytes max)")
+                        + '<textarea name="body" maxlength="1024" required placeholder="'
+                        + t(lang, "回复此问题，不填写账号、密钥等敏感信息", "Reply to this question; omit credentials and other secrets")
+                        + '"></textarea></label>'
+                        + '<label class="check"><input type="checkbox" required name="confirm" value="reply-reviewed">'
+                        + t(lang, "我已核对问题，并确认仅将此回复写入本地群聊。", "I reviewed this question and confirm saving this reply locally.")
+                        + '</label><button type="submit">' + t(lang, "确认回复", "Confirm reply") + '</button></form>')
+        elif live:
+            section += '<p>' + t(lang, "请暂停实时浏览后回复。", "Pause live view to reply.") + '</p>'
+        else:
+            section += '<p class="muted">' + t(lang, "当前只读，请用 --write 启动后回复。", "Read only; start with --write to reply.") + '</p>'
+    elif state["state"] == "answered":
+        section += ('<h2>' + t(lang, "已回复，待继续", "Reply recorded; awaiting resume") + '</h2><p>'
+                    + t(lang, "使用原来的本地讨论命令加 --resume 继续；网页不会启动模型。",
+                        "Resume with the original local discussion command and --resume; this page does not start a model.") + '</p>')
+    elif state["state"] == "closed":
+        section += '<p class="muted">' + t(lang, "本地讨论已结束，可查看结论。", "Local discussion finished; review the conclusion.") + '</p>'
+    else:
+        section += '<p class="muted">' + t(lang, "此群由本地讨论控制器管理，请查看其运行状态。", "Local controller manages this group; inspect its run state.") + '</p>'
+    if live:
+        section += ('<p class="muted">' + t(lang, "每 5 秒更新群聊状态。", "Chat status refreshes every 5 seconds.")
+                    + '</p><a class="button secondary" href="' + page_url(lang, "chat", group["id"]) + '">'
+                    + t(lang, "暂停实时浏览", "Pause live view") + '</a>')
+    return section + '</section>'
+
+
 def render_chat(g, snapshot, token, writable, after, task_counts, lang, *, live=False):
     roles = group_roles(g, lang)
     state = t(lang, "已关闭", "Closed") if g["closed"] else t(lang, "讨论中", "Open")
@@ -467,7 +525,10 @@ def render_chat(g, snapshot, token, writable, after, task_counts, lang, *, live=
     if synthesis and all(event["seq"] != synthesis["seq"] for event in snapshot["events"]):
         summary = structured_card(synthesis, g, lang)
         top_summary = '<div class="summary-card">' + (summary[0] if summary else excerpt(synthesis["body"], lang)) + raw_details(synthesis["body"], lang) + '</div>'
-    if writable and not g["closed"] and not live:
+    local_state = snapshot.get("local_discussion")
+    if local_state is not None:
+        controls = render_local_controls(g, local_state, token, writable, lang, live)
+    elif writable and not g["closed"] and not live:
         controls = ('<section class="chat-controls"><h2>' + t(lang, "录入已审核发言 / 本地群聊", "Record a reviewed contribution") + '</h2>'
                     + form_start("post", token, g["id"], lang=lang, view="chat")
                     + '<div class="row">' + choose("author", t(lang, "发言角色", "Participant"), sorted(g["members"]))
@@ -489,7 +550,7 @@ def render_chat(g, snapshot, token, writable, after, task_counts, lang, *, live=
         controls += '</section>'
     else:
         controls = '<section class="chat-controls"><p class="muted">' + (t(lang, "群聊已关闭；如需继续请新建群聊。", "The discussion is closed. Start a new group to continue.") if g["closed"] else t(lang, "当前只读；发言和关闭已禁用。", "Read-only mode: posting and closing are disabled.")) + '</p></section>'
-    if live:
+    if live and local_state is None:
         controls = ('<section class="chat-controls"><p class="muted">'
                     + t(lang, "每 5 秒更新群聊和任务状态。", "Chat and task status refresh every 5 seconds.")
                     + '</p><a class="button secondary" href="' + page_url(lang, "chat", g["id"]) + '">'
@@ -648,6 +709,7 @@ def render_page(server, query):
                 "SELECT kind, COUNT(*) AS count FROM group_events WHERE group_id=? GROUP BY kind", (first,))}
             snapshot["workflow_managed"] = db.execute(
                 "SELECT 1 FROM group_events WHERE group_id=? AND event_id='workflow-plan-v1'", (first,)).fetchone() is not None
+            snapshot["local_discussion"] = local_question_view(db, selected)
             prefix = task_prefix(first)
             selected["_task_statuses"] = {r["id"]: dict(r) for r in db.execute(
                 "SELECT id,recipient,status FROM messages WHERE substr(id,1,?)=? ORDER BY id LIMIT 100",
@@ -746,7 +808,26 @@ POST_FIELDS = {
     "/post": {"csrf", "group", "author", "event_id", "body", "confirm"},
     "/conclude": {"csrf", "group", "event_id", "body", "confirm"},
     "/task": {"csrf", "id", "sender", "recipient", "body"},
+    "/human-reply": {"csrf", "group", "question_id", "question_hash", "body", "confirm"},
 }
+
+
+def reserved_group_event(event_id):
+    return (event_id.startswith(("workflow-", "wf-status.", "wf-react.", "local-attempt.", "local-turn.",
+                                 "local-error.", "local-question.", "local-reply."))
+            or event_id == local.PLAN_ID)
+
+
+def require_manual_ui_group(db, group_id):
+    if db.execute("SELECT 1 FROM group_events WHERE group_id=? AND event_id=?",
+                  (group_id, local.PLAN_ID)).fetchone():
+        raise RequestError(409, "Local-controller group: use the reviewed human-reply form or controller.")
+    # An ordinary Web post must not race a controller claiming the group.
+    # The trigger runs inside group_post's own transaction; it is connection-only.
+    db.execute("""CREATE TEMP TRIGGER prevent_local_managed_post BEFORE INSERT ON main.group_events
+        WHEN EXISTS(
+            SELECT 1 FROM main.group_events WHERE group_id=NEW.group_id AND event_id='local-plan-v1'
+        ) BEGIN SELECT RAISE(ABORT, 'local-controller managed post denied'); END""")
 
 
 class LocalServer(ThreadingHTTPServer):
@@ -927,11 +1008,18 @@ class Handler(BaseHTTPRequestHandler):
                 roles = relay.parse_members(form["members"].splitlines())
                 relay.group_create(db, form["group"], form["topic"], form["moderator"], roles, form["body"])
                 return url(group=form["group"])
+            if action == "/human-reply":
+                if form["confirm"] != "reply-reviewed":
+                    raise RequestError(400, "Explicit human reply confirmation is required.")
+                local.reply_to_question(db, form["group"], form["question_id"], form["question_hash"],
+                                        form["body"], confirm=True)
+                return url(group=form["group"])
             if action == "/post":
-                if form["event_id"].startswith(("workflow-", "wf-status.", "wf-react.")):
-                    raise RequestError(400, "Workflow event IDs are reserved for the workflow controller.")
+                if reserved_group_event(form["event_id"]):
+                    raise RequestError(400, "Controller event IDs are reserved.")
                 if form["confirm"] != "reviewed":
                     raise RequestError(400, "Explicit review confirmation is required.")
+                require_manual_ui_group(db, form["group"])
                 relay.group_post(db, form["group"], form["event_id"], form["author"], form["body"])
                 return url(group=form["group"])
             if action == "/conclude":
@@ -941,8 +1029,9 @@ class Handler(BaseHTTPRequestHandler):
                 if db.execute("SELECT 1 FROM group_events WHERE group_id=? AND event_id='workflow-plan-v1'",
                               (form["group"],)).fetchone():
                     raise RequestError(409, "Workflow-managed group: use the validated workflow finalize command.")
-                if form["event_id"].startswith(("workflow-", "wf-status.", "wf-react.")):
-                    raise RequestError(400, "Workflow event IDs are reserved for the workflow controller.")
+                if reserved_group_event(form["event_id"]):
+                    raise RequestError(400, "Controller event IDs are reserved.")
+                require_manual_ui_group(db, form["group"])
                 # Connection-local trigger closes the race with a concurrent workflow plan insert.
                 # It is TEMP, changes no persistent schema, and core group_post stays transactional.
                 db.execute("""CREATE TEMP TRIGGER prevent_workflow_close BEFORE INSERT ON main.group_events

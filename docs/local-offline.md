@@ -29,13 +29,15 @@ If a turn reports an error, inspect the saved group and run the same command wit
 
 Add `--human-questions` to the original run to let a role request one necessary task fact with a single line beginning `@user: `. The question is saved as a group event and the controller exits successfully with `state: waiting_for_user`, the question ID and hash, and its call count. No model runs while waiting; repeating the same command with `--resume` before answering returns the same question and zero calls. The question uses the original turn's second-attempt budget: no second question is allowed.
 
-Review the question in the live chat or CLI output. To record a reply, copy the actual question ID and hash from the waiting report:
+Review the question in the live chat or CLI output. For a Web reply, start the UI with `python postbox_ui.py --db mailbox.sqlite3 --write` and open the waiting group. Pause Live view before replying, enter the reviewed task facts and check the confirmation in the question card. The form binds the reply to the displayed question; once saved, it shows “已回复，待继续” (Reply recorded; awaiting resume). Default read-only mode shows the question without a write form.
+
+For a CLI reply, copy the actual question ID and hash from the waiting report:
 
 ```sh
 python local_offline.py reply --db mailbox.sqlite3 --group metric-review --question-id QUESTION_ID --question-hash QUESTION_HASH --body "Use the synthetic fixture A." --confirm
 ```
 
-Only enter non-sensitive task facts; chat and replies live in the local plaintext mailbox. The confirmed reply binds to a unique question identity in this group. Repeating the exact reply succeeds once without another event; a changed answer, wrong hash, stale question, intervening event or different group is rejected. The reply command never calls a model. The live chat shows the question and reply, but currently the reply entry point is CLI, not a self-executing or browser form.
+Only enter non-sensitive task facts; chat and replies live in the local plaintext mailbox. The confirmed reply binds to a unique question identity in this group. Repeating the exact reply succeeds once without another event; a changed answer, wrong hash, stale question, intervening event or different group is rejected. The reply command never calls a model. Both the Web reply form and CLI use the same transactional receipt. The form saves only local text; it cannot start a model or supply a model path/command. Generic Web posts and conclusions are disabled for local-controller groups so they cannot disrupt the ordered transcript.
 
 Then run the original command with the same `--run --human-questions --resume` options. Only pending work resumes, with the human answer included as transcript data. A finished group can still acknowledge an exact duplicate reply without writing anything.
 
