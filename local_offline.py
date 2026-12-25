@@ -498,7 +498,7 @@ def local_action(argv):
         with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5)) as db:
             db.row_factory = sqlite3.Row
             if (db.execute("PRAGMA application_id").fetchone()[0] != 1095912537
-                    or db.execute("PRAGMA user_version").fetchone()[0] not in (1, relay.SCHEMA_VERSION)):
+                    or db.execute("PRAGMA user_version").fetchone()[0] not in (1, 2, relay.SCHEMA_VERSION)):
                 raise relay.RelayError("unsupported mailbox")
             report = validate_final(db, args.group, args.checker)
         relay.output(report)

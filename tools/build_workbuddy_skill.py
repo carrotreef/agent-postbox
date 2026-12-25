@@ -21,7 +21,7 @@ examples_zh:
   - "读取我指定的群组，按分配角色提出一条回复"
 examples_en:
   - "Read the assigned group and propose one contribution"
-version: "0.1.0"
+version: "0.2.0"
 author: "Agent Postbox contributors"
 ---
 """

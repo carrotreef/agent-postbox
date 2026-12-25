@@ -379,7 +379,7 @@ def react(path, group_id, data):
             bounded(response, "reaction", 2048)
             if _events(db, group_id) != expected:
                 raise relay.RelayError("discussion changed; manual review")
-            item = relay.group_post(db, group_id, f"wf-react.{agent['name']}", agent["name"], response)
+            item = relay._controller_post(db, group_id, f"wf-react.{agent['name']}", agent["name"], response)
             if not item["created"]:
                 raise relay.RelayError("unexpected duplicate reaction event")
             expected.append(item["event"])

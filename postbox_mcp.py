@@ -30,7 +30,7 @@ class Bridge:
         group = relay.get_group(conn, self.group)
         if self.participant not in group["members"] or self.participant == group["moderator"]:
             raise relay.RelayError("Bridge requires an assigned non-moderator participant")
-        managed = conn.execute("SELECT 1 FROM group_events WHERE group_id=? AND event_id=?", (self.group,handoff.PLAN)).fetchone()
+        managed = conn.execute("SELECT 1 FROM group_events e JOIN groups g ON g.id=e.group_id WHERE e.group_id=? AND e.author=g.moderator AND e.kind='message' AND e.event_id=?", (self.group,handoff.PLAN)).fetchone()
         if bool(managed) != bool(self.handoff_turn):
             raise relay.RelayError("handoff group requires matching scoped turn")
         return group
