@@ -272,3 +272,5 @@ Agent Postbox 是本地 AI 群组讨论 + 协作信箱，不需要模型 API Key
 MIT for original AI-assisted implementation that contributors have authority to license. [Third-party notices](THIRD_PARTY_NOTICES.md). Agent Postbox is an independent, unofficial project, not affiliated with or endorsed by OpenAI, Anthropic, Google, Tencent, DeepSeek or any referenced provider. Product names and marks identify compatibility or documented interfaces; their owners retain all rights. Issues and contributions are welcome; please use synthetic examples and never attach private mailboxes.
 
 See [three-role provider handoff](docs/provider-handoff.md) for saved per-role model choices, a bounded sequential adapter contract, and independent MCP contribution validation. Production provider adapters require independent approval and verification; offline fixtures exercise the transport.
+
+See [official CLI evidence probes](docs/official-cli-probes.md) for explicit read-only Antigravity and Codex status diagnostics and bounded, blocked adapter previews.

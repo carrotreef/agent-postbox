@@ -17,7 +17,7 @@ The three dropdowns allow different models per role from the group's approved ca
 
 ## Adapter contract and dispatch
 
-An operator must independently review each real adapter and expressly authorize actual provider calls. No production adapter is supplied. Until the adapter is present, verified, and authorized, launch is blocked. Offline test fixtures are not real status adapters.
+An operator must independently review each real adapter and expressly authorize actual provider calls. No production adapter is supplied. [Official CLI evidence probes](official-cli-probes.md) provide a separately invoked read-only diagnostic and blocked status/turn entries; they never authorize model execution. Until the adapter is present, verified, and authorized, launch is blocked. Offline test fixtures are not real status adapters.
 
 Use a local trusted directory containing only reviewed provider files named dsh.py, antigravity.py, and/or codex.py. The supervisor invokes the selected file with the current Python executable, a fixed status or turn argument, and the approved model ID. The source file must match the configured fingerprint; no shell or arbitrary command supplied by a model, group or browser is accepted. Do not use a provider session with unrestricted shell or unrelated file access.
 
