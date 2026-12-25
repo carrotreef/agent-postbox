@@ -22,6 +22,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import agent_relay as relay
 import local_offline as local
+import handoff
 
 HOST = "127.0.0.1"
 MAX_FORM = 128 * 1024
@@ -519,6 +520,34 @@ def render_local_controls(group, state, token, writable, lang, live):
     return section + '</section>'
 
 
+def render_handoff_controls(group, state, token, writable, lang, live):
+    section = '<section class="chat-controls"><h2>' + t(lang,"选择各角色模型","Choose models for each role") + '</h2>'
+    if state is None:
+        return section + '<p>' + t(lang,"群计划异常，请检查记录。","Invalid handoff plan; inspect the transcript.") + '</p></section>'
+    edit=state["editable"] and writable and not live
+    if edit:
+        section += form_start("handoff-select",token,group["id"],lang=lang,view="chat") + hidden("proof",state["proof"])
+    for role,choice in state["choices"].items():
+        selection=choice["provider"]+":"+choice["model"]
+        if edit:
+            section += f'<label>{esc(role)}<select name="{esc(role)}">'
+            for provider,models in state["catalog"].items():
+                for model in models:
+                    value=provider+":"+model["id"]
+                    section += f'<option value="{esc(value)}"'+(' selected' if value==selection else '')+f'>{esc(model["label"])}</option>'
+            section += '</select></label>'
+        else:
+            section += f'<p>{esc(role)}: {esc(selection)}</p>'
+    if edit:
+        section += ('<label class="check"><input type="checkbox" required name="confirm" value="select-reviewed">'
+                    + t(lang,"确认保存选择（不启动模型）","Confirm saving choices (no model calls)")
+                    + '</label><button type="submit">'+t(lang,"保存模型选择","Save model choices")+'</button></form>')
+    section += '<p class="muted">'+t(lang,"仅显示操作者已许可的模型；不代表当前在线额度。运行仍需从 CLI 显式确认。","Shows operator-approved models, not current provider availability. Dispatch still requires explicit CLI authorization.")+'</p>'
+    if live:
+        section += '<a class="button secondary" href="'+page_url(lang,"chat",group["id"])+'">'+t(lang,"暂停实时浏览","Pause live view")+'</a>'
+    return section+'</section>'
+
+
 def render_chat(g, snapshot, token, writable, after, task_counts, lang, *, live=False):
     roles = group_roles(g, lang)
     state = t(lang, "已关闭", "Closed") if g["closed"] else t(lang, "讨论中", "Open")
@@ -536,7 +565,9 @@ def render_chat(g, snapshot, token, writable, after, task_counts, lang, *, live=
         summary = structured_card(synthesis, g, lang)
         top_summary = '<div class="summary-card">' + (summary[0] if summary else excerpt(synthesis["body"], lang)) + raw_details(synthesis["body"], lang) + '</div>'
     local_state = snapshot.get("local_discussion")
-    if local_state is not None:
+    if snapshot.get("handoff_managed"):
+        controls = render_handoff_controls(g,snapshot.get("handoff_state"),token,writable,lang,live)
+    elif local_state is not None:
         controls = render_local_controls(g, local_state, token, writable, lang, live)
     elif writable and not g["closed"] and not live:
         controls = ('<section class="chat-controls"><h2>' + t(lang, "录入已审核发言 / 本地群聊", "Record a reviewed contribution") + '</h2>'
@@ -560,7 +591,7 @@ def render_chat(g, snapshot, token, writable, after, task_counts, lang, *, live=
         controls += '</section>'
     else:
         controls = '<section class="chat-controls"><p class="muted">' + (t(lang, "群聊已关闭；如需继续请新建群聊。", "The discussion is closed. Start a new group to continue.") if g["closed"] else t(lang, "当前只读；发言和关闭已禁用。", "Read-only mode: posting and closing are disabled.")) + '</p></section>'
-    if live and local_state is None:
+    if live and local_state is None and not snapshot.get("handoff_managed"):
         controls = ('<section class="chat-controls"><p class="muted">'
                     + t(lang, "每 5 秒更新群聊和任务状态。", "Chat and task status refresh every 5 seconds.")
                     + '</p><a class="button secondary" href="' + page_url(lang, "chat", g["id"]) + '">'
@@ -719,6 +750,12 @@ def render_page(server, query):
                 "SELECT kind, COUNT(*) AS count FROM group_events WHERE group_id=? GROUP BY kind", (first,))}
             snapshot["workflow_managed"] = db.execute(
                 "SELECT 1 FROM group_events WHERE group_id=? AND event_id='workflow-plan-v1'", (first,)).fetchone() is not None
+            snapshot["handoff_managed"] = db.execute("SELECT 1 FROM group_events WHERE group_id=? AND event_id=?",(first,handoff.PLAN)).fetchone() is not None
+            if snapshot["handoff_managed"]:
+                try:
+                    snapshot["handoff_state"]=handoff.selection_view(db,first)
+                except relay.RelayError:
+                    snapshot["handoff_state"]=None
             snapshot["local_discussion"] = local_question_view(db, selected)
             if snapshot["local_discussion"] is not None:
                 server.decorate_resume(db, selected, snapshot["local_discussion"])
@@ -822,24 +859,25 @@ POST_FIELDS = {
     "/task": {"csrf", "id", "sender", "recipient", "body"},
     "/human-reply": {"csrf", "group", "question_id", "question_hash", "body", "confirm"},
     "/local-resume": {"csrf", "group", "resume_hash", "confirm"},
+    "/handoff-select": {"csrf","group","proof","confirm",*handoff.ROLES},
 }
 
 
 def reserved_group_event(event_id):
     return (event_id.startswith(("workflow-", "wf-status.", "wf-react.", "local-attempt.", "local-turn.",
-                                 "local-error.", "local-question.", "local-reply."))
+                                 "local-error.", "local-question.", "local-reply.", "handoff-"))
             or event_id == local.PLAN_ID)
 
 
 def require_manual_ui_group(db, group_id):
-    if db.execute("SELECT 1 FROM group_events WHERE group_id=? AND event_id=?",
-                  (group_id, local.PLAN_ID)).fetchone():
+    if db.execute("SELECT 1 FROM group_events WHERE group_id=? AND event_id IN (?,?)",
+                  (group_id, local.PLAN_ID, handoff.PLAN)).fetchone():
         raise RequestError(409, "Local-controller group: use the reviewed human-reply form or controller.")
     # An ordinary Web post must not race a controller claiming the group.
     # The trigger runs inside group_post's own transaction; it is connection-only.
     db.execute("""CREATE TEMP TRIGGER prevent_local_managed_post BEFORE INSERT ON main.group_events
         WHEN EXISTS(
-            SELECT 1 FROM main.group_events WHERE group_id=NEW.group_id AND event_id='local-plan-v1'
+            SELECT 1 FROM main.group_events WHERE group_id=NEW.group_id AND event_id IN ('local-plan-v1','handoff-plan-v1')
         ) BEGIN SELECT RAISE(ABORT, 'local-controller managed post denied'); END""")
 
 
@@ -1111,6 +1149,17 @@ class Handler(BaseHTTPRequestHandler):
             if action == "/create":
                 roles = relay.parse_members(form["members"].splitlines())
                 relay.group_create(db, form["group"], form["topic"], form["moderator"], roles, form["body"])
+                return url(group=form["group"])
+            if action == "/handoff-select":
+                if form["confirm"]!="select-reviewed" or not re.fullmatch(r"[0-9a-f]{64}",form["proof"]):
+                    raise RequestError(400,"Explicit model selection confirmation is required.")
+                choices={}
+                for role in handoff.ROLES:
+                    pair=form[role].split(":")
+                    if len(pair)!=2:
+                        raise RequestError(400,"Invalid provider/model selection.")
+                    choices[role]={"provider":pair[0],"model":pair[1]}
+                handoff.select(db,form["group"],choices,form["proof"])
                 return url(group=form["group"])
             if action == "/human-reply":
                 if form["confirm"] != "reply-reviewed":
