@@ -454,8 +454,8 @@ def group_roles(g, lang):
 
 
 def local_question_view(db, group):
-    if not db.execute("SELECT 1 FROM group_events WHERE group_id=? AND event_id=?",
-                      (group["id"], local.PLAN_ID)).fetchone():
+    if not db.execute("SELECT 1 FROM group_events WHERE group_id=? AND event_id=? AND author=? AND kind='message'",
+                      (group["id"], local.PLAN_ID, group["moderator"])).fetchone():
         return None
     try:
         rows = local.snapshot(db, group["id"])

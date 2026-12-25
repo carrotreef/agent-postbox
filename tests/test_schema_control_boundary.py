@@ -1,5 +1,8 @@
 """Schema generation and historical controller-event compatibility."""
 from contextlib import closing
+import http.client
+import threading
+from urllib.parse import urlencode
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -127,3 +130,81 @@ class SchemaControlBoundary(unittest.TestCase):
         self.assertEqual(result.returncode,0,result.stderr)
         with ui.readonly(self.path) as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],2)
+
+    def test_legacy_local_plan_text_real_chat_forms_and_controller_boundaries(self):
+        import local_offline as local
+        self.seed_legacy()
+        text="Historical plain message <script>not executable</script>"
+        with closing(sqlite3.connect(self.path)) as raw:
+            raw.execute("INSERT INTO group_events(group_id,event_id,author,kind,body,created_at) VALUES(?,?,?,?,?,?)",
+                        ("plain","local-plan-v1","solver","message",text,1.0))
+            raw.commit()
+
+        def start(writable):
+            server=ui.LocalServer(self.path,port=0,writable=writable)
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+            def stop():
+                server.shutdown();server.server_close();thread.join(5)
+            self.addCleanup(stop)
+            return server
+
+        def request(server,endpoint,form=None):
+            c=http.client.HTTPConnection(*server.server_address,timeout=5)
+            try:
+                if form is None:c.request("GET",endpoint)
+                else:
+                    body=urlencode({"csrf":server.csrf,**form})
+                    c.request("POST",endpoint,body,{"Origin":server.origin,"Content-Type":"application/x-www-form-urlencoded"})
+                r=c.getresponse();return r.status,r.read().decode("utf8")
+            finally:c.close()
+
+        readonly=start(False)
+        route="/?view=chat&group=plain&lang=en"
+        status,page=request(readonly,route)
+        self.assertEqual(status,200)
+        self.assertIn("Historical plain message",page)
+        self.assertNotIn("<script>not executable</script>",page)
+        self.assertNotIn('action="/post"',page)
+        self.assertNotIn('action="/conclude"',page)
+        with ui.readonly(self.path) as observer:
+            self.assertEqual(observer.execute("PRAGMA user_version").fetchone()[0],2)
+            before=relay.group_view(observer,"plain")["events"]
+        with relay.connect(self.path) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],3)
+            self.assertEqual(relay.group_view(db,"plain")["events"],before)
+            settings={"model_sha256":"a"*64,"device":"cpu","output_tokens":80,"timeout_seconds":10}
+            local.run_discussion(db,"managed","Fixture","One task",settings,
+                                 lambda *a:"@user: Which case?",human_questions=True)
+            relay.group_create(db,"ambiguous","Fixture","human",{"solver":"planner"},"Task")
+            relay._controller_post(db,"ambiguous","local-plan-v1","human","Historical ambiguous marker")
+
+        writable=start(True)
+        status,page=request(writable,route)
+        self.assertEqual(status,200)
+        self.assertIn("Historical plain message",page)
+        self.assertNotIn("<script>not executable</script>",page)
+        self.assertIn('action="/post"',page)
+        self.assertIn('action="/conclude"',page)
+        post={"group":"plain","author":"solver","event_id":"next","body":"Reviewed text","confirm":"reviewed"}
+        close={"group":"plain","event_id":"final","body":"Reviewed conclusion","confirm":"close"}
+        self.assertEqual(request(writable,"/post",post)[0],303)
+        self.assertEqual(request(writable,"/conclude",close)[0],303)
+        status,page=request(writable,route)
+        self.assertEqual(status,200)
+        self.assertIn("Reviewed conclusion",page)
+        self.assertNotIn('action="/post"',page)
+        self.assertNotIn('action="/conclude"',page)
+        for group in ("managed","ambiguous"):
+            status,page=request(writable,f"/?view=chat&group={group}&lang=en")
+            self.assertEqual(status,200)
+            self.assertNotIn('action="/post"',page)
+            self.assertNotIn('action="/conclude"',page)
+            if group=="managed":self.assertIn('action="/human-reply"',page)
+            self.assertEqual(request(writable,"/post",{**post,"group":group})[0],409)
+            self.assertEqual(request(writable,"/conclude",{**close,"group":group})[0],409)
+        with relay.connect(self.path) as db:
+            view=relay.group_view(db,"plain")
+            self.assertEqual(view["events"][:len(before)],before)
+            self.assertTrue(view["group"]["closed"])
+            for group in ("managed","ambiguous"):
+                self.assertFalse(relay.get_group(db,group)["closed"])
