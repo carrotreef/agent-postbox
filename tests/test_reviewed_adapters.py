@@ -33,6 +33,11 @@ class ReviewedAdapters(unittest.TestCase):
         with relay.connect(self.db) as db:
             return relay.group_view(db, "review")["events"]
 
+    def mailbox_state(self):
+        """Include group metadata, events, receipts and receipt-table existence."""
+        with relay.connect(self.db) as db:
+            return tuple(db.iterdump())
+
     def correction(self):
         with relay.connect(self.db) as db:
             relay.group_post(db, "review", "correction", "human", "quantity=11, range 1-10")
@@ -57,6 +62,20 @@ class ReviewedAdapters(unittest.TestCase):
             return call("group-post-reviewed", "review", "--from", "solver", "--id", turn,
                         "--proof-file", str(proof_file), "--body-file", str(body_file), code=code)
         old = read()
+        body_file.write_bytes("9 合法".encode())
+        current_json = json.dumps(old).encode("utf-8")
+        malformed = {
+            "duplicate key": b'{"version":1,' + current_json[1:],
+            "oversize": current_json + b" " * (2049 - len(current_json)),
+            "invalid UTF-8": current_json.replace(b'"solver"', b'"solver\xff"'),
+        }
+        before = self.mailbox_state()
+        for label, data in malformed.items():
+            with self.subTest(proof_file=label):
+                proof_file.write_bytes(data)
+                self.assertIn(b"INVALID_PROOF", write("malformed", 2))
+                self.assertEqual(self.mailbox_state(), before)
+        proof_file.write_bytes(current_json)
         self.correction()
         body_file.write_bytes("9 合法".encode())
         before = self.events()
@@ -133,10 +152,38 @@ class ReviewedAdapters(unittest.TestCase):
             async with session(writable=False) as s:
                 self.assertEqual({x.name for x in (await s.list_tools()).tools}, {"read_group"})
                 self.assertIn("read_proof", payload(await s.call_tool("read_group", {})))
+            async with session(reviewed=False) as s:
+                tools = {x.name: x for x in (await s.list_tools()).tools}
+                schema = tools["post_message"].inputSchema
+                self.assertEqual(set(schema["properties"]), {"turn_id", "message"})
+                self.assertEqual(set(schema["required"]), {"turn_id", "message"})
+                legacy = payload(await s.call_tool("post_message", {"turn_id":"legacy","message":"Legacy text"}))
+                self.assertTrue(legacy["created"])
+                self.assertNotIn("receipt_id", legacy)
             async with session() as s:
                 tools = {x.name: x for x in (await s.list_tools()).tools}
                 self.assertIn("read_proof", tools["post_message"].inputSchema["required"])
                 old = payload(await s.call_tool("read_group", {}))["read_proof"]
+                before = self.mailbox_state()
+                missing = dict(old)
+                del missing["digest"]
+                malformed = {
+                    "missing key": missing,
+                    "extra key": dict(old, unexpected="synthetic"),
+                    "boolean sequence": dict(old, last_seq=True),
+                    "bad digest": dict(old, digest="x" * 64),
+                }
+                for label, bad in malformed.items():
+                    with self.subTest(proof=label):
+                        rejected = await s.call_tool("post_message", {"turn_id":"malformed","message":"Candidate","read_proof":bad})
+                        self.assertTrue(rejected.isError)
+                        self.assertIn("INVALID_PROOF", str(rejected.content))
+                        self.assertEqual(self.mailbox_state(), before)
+                # Current proof; stale state must not hide an ordinary ID collision.
+                collision = await s.call_tool("post_message", {"turn_id":"legacy","message":"Legacy text","read_proof":old})
+                self.assertTrue(collision.isError)
+                self.assertIn("CONFLICT", str(collision.content))
+                self.assertEqual(self.mailbox_state(), before)
                 self.correction()
                 before = self.events()
                 stale = await s.call_tool("post_message", {"turn_id":"old","message":"9 valid","read_proof":old})
@@ -163,4 +210,18 @@ class ReviewedAdapters(unittest.TestCase):
                 self.assertTrue(rejected.isError)
                 self.assertIn("INVALID_PROOF", str(rejected.content))
             self.assertEqual([x["body"] for x in self.events()][-2:], ["11 不合法","Later"])
-        asyncio.run(asyncio.wait_for(run(), 30))
+            # Close through the ordinary moderator CLI, then start a new stdio process.
+            closed = subprocess.run([sys.executable, str(ROOT / "agent_relay.py"), "--db", str(self.db),
+                                     "group-conclude", "review", "--from", "human", "--id", "final",
+                                     "--body", "Closed"], capture_output=True, timeout=15)
+            self.assertEqual(closed.returncode, 0, closed.stderr)
+            before = self.mailbox_state()
+            async with session() as s:
+                retry = payload(await s.call_tool("post_message", args))
+                self.assertEqual(retry, {**original, "created": False})
+                self.assertEqual(self.mailbox_state(), before)
+                rejected = await s.call_tool("post_message", {**args, "turn_id":"fresh-after-close"})
+                self.assertTrue(rejected.isError)
+                self.assertIn("STALE", str(rejected.content))
+                self.assertEqual(self.mailbox_state(), before)
+        asyncio.run(asyncio.wait_for(run(), 60))
