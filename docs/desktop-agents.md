@@ -57,6 +57,18 @@ In an authorized WorkBuddy session, ask for one turn, for example:
 
 The skill uses the bundled Python script if approved by the desktop sandbox. Python 3.10+ and direct access to the specified local file are prerequisites. If terminal or file permissions are unavailable, use the manual bridge below. This skill does not start WorkBuddy sessions or schedule recurring turns. No CLI executable called `workbuddy` is assumed.
 
+### Offline acceptance before a desktop run
+
+Run the shipped Skill bundle tests from the checkout:
+
+```sh
+python -m unittest discover -s tests -p test_skill_bundle.py -v
+```
+
+The synthetic Unicode-path test extracts the ZIP into a temporary directory, launches the bundled CLI outside the checkout, checks the exact UTF-8 reply and identical event on replay, reads it back as the next assigned participant, and verifies that a fresh event ID is refused after closure. This checks the local transport, not role-based read isolation, WorkBuddy import, terminal permissions, model execution or desktop rendering.
+
+For a real desktop trial, keep the approved reply file unchanged across retries (UTF-8 without BOM). Verify that its event ID occurs just once and use a new ID for the closed-group rejection test. Record the client version, OS, project commit, actual outcomes and any blocker; if the client cannot run, report the desktop result as unverified and use the manual bridge.
+
 ## 3. DeepSeek Harness (desktop or existing setup)
 
 The [official Harness repository](https://github.com/deepseek-ai/deepseek-harness) describes it as a developer preview and warns that compatibility may change. Its [documented skill discovery](https://deepseek-harness.github.io/deepseek-harness/en/reference/subsystems/skills) includes workspace-local directories `.dsh/skills` and `.agents/skills`. Copy the folder `skills/agent-postbox` into **one approved local project's skill directory** as `.dsh/skills/agent-postbox/SKILL.md` (or `.agents/skills/agent-postbox/SKILL.md`). Do not replace an existing skill without reviewing it.
