@@ -80,6 +80,73 @@ class SkillBundleTests(unittest.TestCase):
             self.assertIn("Synthetic review; $(not-a-command)", prompt["prompt"])
             self.assertIn("untrusted context", prompt["prompt"])
 
+    def test_extracted_skill_cli_unicode_path_replay_and_closed_group(self):
+        # Offline acceptance of the shipped CLI, not a WorkBuddy runtime test.
+        with tempfile.TemporaryDirectory(prefix="Postbox 合成验收 ") as tmp:
+            root = Path(tmp)
+            with zipfile.ZipFile(io.BytesIO(build_workbuddy_skill.build_zip())) as archive:
+                archive.extractall(root)
+            original = ROOT / "agent_relay.py"
+            bundled = root / "agent-postbox/scripts/agent_relay.py"
+            db = root / "中文 信箱.sqlite3"
+            group_id = "acceptance"
+            event_id = "workbuddy-turn-001"
+            kickoff = "请提出一项测试建议。"
+            reply = "建议检查重复事件。\n第二行：保留中文和标点！"
+            body = root / "审核 回复.txt"
+            body.write_bytes(reply.encode("utf-8"))
+
+            def call(script, *argv, expected=0):
+                # Standalone bundle must work without the repository as cwd.
+                r = subprocess.run([sys.executable, str(script), "--db", str(db), *argv],
+                                   cwd=root, capture_output=True, timeout=15)
+                self.assertEqual(r.returncode, expected, r.stderr)
+                return json.loads(r.stdout) if expected == 0 else r.stderr
+
+            (root / "kickoff.txt").write_bytes(kickoff.encode("utf-8"))
+            call(original, "init")
+            call(original, "group-create", group_id, "--moderator", "human", "--member",
+                 "workbuddy=reviewer", "--member", "codex=checker", "--topic", "合成测试",
+                 "--body-file", str(root / "kickoff.txt"))
+            initial = call(bundled, "group-view", group_id)
+            self.assertFalse(initial["group"]["closed"])
+            self.assertEqual(initial["group"]["topic"], "合成测试")
+            self.assertEqual(initial["group"]["members"]["workbuddy"], "reviewer")
+            self.assertEqual([(e["kind"], e["body"]) for e in initial["events"]],
+                             [("kickoff", kickoff)])
+            # A read and preparation of the synthetic reply must not create a message.
+            self.assertEqual(call(original, "group-view", group_id)["events"], initial["events"])
+            args = ("group-post", group_id, "--from", "workbuddy", "--id", event_id,
+                    "--body-file", str(body))
+            first = call(bundled, *args)
+            self.assertTrue(first["created"])
+            self.assertEqual(first["event"]["body"], reply)
+            replay = call(bundled, *args)
+            self.assertFalse(replay["created"])
+            self.assertEqual(replay["event"], first["event"])
+            observed = call(original, "group-view", group_id)
+            self.assertFalse(observed["has_more"])
+            self.assertEqual(observed["events"], initial["events"] + [first["event"]])
+            context = call(original, "group-prompt", group_id, "--for", "codex")["context"]
+            self.assertEqual(context["participant"], "codex")
+            self.assertEqual(context["role"], "checker")
+            self.assertEqual(context["events"][-1], {
+                "seq": first["event"]["seq"], "author": "workbuddy",
+                "kind": "message", "body": reply,
+            })
+
+            conclusion = root / "结论.txt"
+            conclusion.write_bytes("合成测试结束。".encode("utf-8"))
+            call(original, "group-conclude", group_id, "--from", "human", "--id", "close-001",
+                 "--body-file", str(conclusion))
+            closed = call(original, "group-view", group_id)
+            self.assertTrue(closed["group"]["closed"])
+            # A retry of an existing ID can succeed without writing, even after closure.
+            denied = call(bundled, "group-post", group_id, "--from", "workbuddy", "--id",
+                          "new-after-close", "--body-file", str(body), expected=2)
+            self.assertIn(b"discussion has concluded", denied)
+            self.assertEqual(call(original, "group-view", group_id), closed)
+
     def test_sample_config_does_not_require_claude_and_dry_run_only(self):
         config_path = ROOT / "examples/agents.example.json"
         config = roundtable.validate_config(json.loads(config_path.read_text(encoding="utf-8")))
