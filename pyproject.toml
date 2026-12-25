@@ -22,6 +22,7 @@ agent-postbox-roundtable = "roundtable:main"
 agent-postbox-ui = "postbox_ui:main"
 agent-postbox-workflow = "workflow:main"
 agent-postbox-local = "local_offline:main"
+agent-postbox-handoff = "handoff:main"
 
 [tool.setuptools]
-py-modules = ["agent_relay", "roundtable", "postbox_ui", "workflow", "postbox_mcp", "local_offline"]
+py-modules = ["agent_relay", "roundtable", "postbox_ui", "workflow", "postbox_mcp", "local_offline", "handoff"]

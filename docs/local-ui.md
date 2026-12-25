@@ -66,3 +66,5 @@ This tool is for a **single trusted local OS-user workspace**, not a public serv
 - 真实数据库默认只读；使用 `--write` 才开启人工修改。只能本机访问，禁止代理或远程转发。这个版本没有自动调用 Codex、DeepSeek、反重力、WorkBuddy 或其他模型的按钮。
 
 For a local discussion that has asked a human question, an operator can enable one explicit resume with a fixed group and local checkpoint fingerprint. See [Resume in the local browser](local-offline.md#resume-in-the-local-browser). Ordinary UI launches remain model-free.
+
+For a prepared three-role group, choose the operator-approved provider/model for each role and save locally. See [provider handoff](provider-handoff.md); selecting a model never dispatches a provider.
