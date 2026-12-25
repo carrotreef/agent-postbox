@@ -29,3 +29,12 @@ class WorkBuddyUpgradeTests(unittest.TestCase):
                 self.skipTest('v1-specific negative case; use pinned two-ZIP acceptance')
             with self.assertRaisesRegex(ValueError, 'version is not 2'):
                 check_workbuddy_upgrade.check(bundle, bundle)
+
+    def test_matrix_checks_all_three_pairs(self):
+        from unittest.mock import patch, call
+        with patch.object(check_workbuddy_upgrade, 'check_pair', return_value={'row': 'pass'}) as check:
+            result = check_workbuddy_upgrade.check_matrix('v1', 'v2', 'v3')
+        self.assertEqual(list(result), ['v1_to_v2', 'v1_to_v3', 'v2_to_v3'])
+        self.assertEqual(check.call_args_list, [
+            call('v1', 'v2', 1, 2), call('v1', 'v3', 1, 3), call('v2', 'v3', 2, 3)
+        ])
