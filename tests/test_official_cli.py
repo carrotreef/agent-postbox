@@ -16,7 +16,8 @@ import roundtable as rt
 
 ROOT=Path(__file__).resolve().parents[1]
 RPC=r"""
-import json,sys
+import json,sys,os
+assert os.environ.get("RUST_LOG")=="warn"
 expected=["initialize","initialized","account/read","account/rateLimits/read","model/list"]
 for method in expected:
     request=json.loads(sys.stdin.readline())
@@ -70,6 +71,38 @@ class OfficialProbeTests(unittest.TestCase):
         self.assertFalse(cli.parse_codex(account,limits,models,"other-model")["model_listed"])
         account["account"]["type"]="apiKey"
         self.assertFalse(cli.parse_codex(account,limits,models,"fixture-model")["chatgpt_account_observed"])
+
+    def test_agy_models_only_exact_progress_note(self):
+        for note in (b"Fetching available models...\n",b"Fetching available models...\r\n",b""):
+            (self.directory/"models").write_text(
+                "import sys,time; sys.stderr.buffer.write("+repr(note)+"); sys.stderr.flush(); time.sleep(.06); print('gemini-fixture\\tFixture')",
+                encoding="utf8")
+            raw=cli.bounded_command(self.exe,self.config["sha256"],["models"],self.directory)
+            self.assertTrue(cli.parse_agy_models(raw,"gemini-fixture"))
+        for note in (b"Fetching available models...\nWARNING",b"Fetching available models...\n\n",
+                     b"Fetching available modelz...\n",b"Fetching available models...",b"Warning"):
+            (self.directory/"models").write_text(
+                "import sys;sys.stderr.buffer.write("+repr(note)+"); print('gemini-fixture\\tFixture')",
+                encoding="utf8")
+            with self.assertRaises(relay.RelayError):
+                cli.bounded_command(self.exe,self.config["sha256"],["models"],self.directory)
+        (self.directory/"usage").write_text(
+            "import sys;sys.stderr.buffer.write(b'Fetching available models...\\n');print('{}')",encoding="utf8")
+        with self.assertRaises(relay.RelayError):
+            cli.bounded_command(self.exe,self.config["sha256"],["usage","--json"],self.directory)
+
+    def test_codex_warning_level_is_child_only_and_warning_still_blocks(self):
+        (self.directory/"app-server").write_text(RPC,encoding="utf8")
+        with patch.dict(os.environ,{"RUST_LOG":"debug"}):
+            result=cli.rpc_exchange(self.exe,self.config["sha256"],self.directory)
+            self.assertEqual(len(result),3)
+            self.assertEqual(os.environ["RUST_LOG"],"debug")
+        (self.directory/"app-server").write_text(
+            "import os,sys,json;assert os.environ['RUST_LOG']=='warn';"
+            "r=json.loads(sys.stdin.readline());sys.stderr.write('WARN fixture\\n');sys.stderr.flush();"
+            "print(json.dumps({'id':r['id'],'result':{}}),flush=True)",encoding="utf8")
+        with self.assertRaises(relay.RelayError):
+            cli.rpc_exchange(self.exe,self.config["sha256"],self.directory)
 
     def test_invalid_status_and_malformed_quota(self):
         for raw in (b'{"status":"SUCCESS","status":"ERROR"}',b'{"status":"ERROR"}',

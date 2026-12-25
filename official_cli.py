@@ -82,6 +82,11 @@ def child_env():
 
 def bounded_command(executable, expected, args, cwd):
     check_binary(executable,expected)
+    # Only the fixed Antigravity model-list operation emits this observed
+    # informational line. Bound its length while running and compare bytes
+    # after exit; every other diagnostic remains a blocking condition.
+    allowed_stderr = (b"", b"Fetching available models...\n", b"Fetching available models...\r\n") if args == ["models"] else (b"",)
+    stderr_limit = max(map(len, allowed_stderr))
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
         proc=subprocess.Popen([str(executable),*args],stdin=subprocess.DEVNULL,stdout=stdout,stderr=stderr,
                               cwd=str(cwd),env=child_env(),shell=False,start_new_session=os.name=="posix")
@@ -89,10 +94,13 @@ def bounded_command(executable, expected, args, cwd):
         try:
             while proc.poll() is None:
                 if (time.monotonic()>=deadline or os.fstat(stdout.fileno()).st_size>MAX_OUTPUT or
-                        os.fstat(stderr.fileno()).st_size):
+                        os.fstat(stderr.fileno()).st_size>stderr_limit):
                     raise relay.RelayError("official read-only command unconfirmed")
                 time.sleep(.025)
-            if proc.returncode or os.fstat(stderr.fileno()).st_size or os.fstat(stdout.fileno()).st_size>MAX_OUTPUT:
+            if proc.returncode or os.fstat(stderr.fileno()).st_size>stderr_limit or os.fstat(stdout.fileno()).st_size>MAX_OUTPUT:
+                raise relay.RelayError("official read-only command unconfirmed")
+            stderr.seek(0)
+            if stderr.read(stderr_limit+1) not in allowed_stderr:
                 raise relay.RelayError("official read-only command unconfirmed")
             stdout.seek(0)
             return stdout.read(MAX_OUTPUT+1)
@@ -155,9 +163,14 @@ def rpc_exchange(executable, digest, workspace):
     check_binary(executable,digest)
     messages=queue.Queue(maxsize=16)
     stopped=threading.Event()
+    # Documented log verbosity for this read-only app-server process only.
+    # Warnings/errors still reach stderr and block; do not alter the parent
+    # or the provider's stored configuration.
+    env = {k:v for k,v in child_env().items() if k.upper() != "RUST_LOG"}
+    env["RUST_LOG"] = "warn"
     with tempfile.TemporaryFile() as stderr:
         proc=subprocess.Popen([str(executable),"app-server"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,
-                              stderr=stderr,cwd=str(workspace),env=child_env(),shell=False,
+                              stderr=stderr,cwd=str(workspace),env=env,shell=False,
                               start_new_session=os.name=="posix")
         def reader():
             total=0
