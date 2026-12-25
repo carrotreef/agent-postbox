@@ -13,6 +13,7 @@ import sys
 import time
 import uuid
 from contextlib import contextmanager
+from collections import deque
 from pathlib import Path
 
 VERSION = "0.1.0"
@@ -27,6 +28,16 @@ STATUSES = ("pending", "claimed", "done", "failed")
 
 class RelayError(Exception):
     """Invalid request or state transition."""
+
+
+class ReviewedTurnError(RelayError):
+    """A reviewed-turn request was rejected without a new event or receipt."""
+
+    def __init__(self,code):
+        self.code=code
+        super().__init__({"STALE":"reviewed snapshot changed",
+                          "CONFLICT":"reviewed event receipt conflicts",
+                          "INVALID_PROOF":"invalid reviewed-turn request"}[code])
 
 
 def check_id(value, field):
@@ -484,6 +495,166 @@ def _message_locked(db, group_id, event_id, author, body):
                         (group_id, event_id, author, "message", body, time.time()))
     row = db.execute("SELECT * FROM group_events WHERE seq=?", (cursor.lastrowid,)).fetchone()
     return {"created": True, "event": dict(row)}
+
+
+# Additive v3 table: only successful reviewed posts create it. Existing
+# ordinary clients can continue to append events, invalidating pending proofs.
+_REVIEWED_RECEIPTS = """
+CREATE TABLE IF NOT EXISTS reviewed_group_receipts (
+    group_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    proof_json TEXT NOT NULL,
+    receipt_id TEXT NOT NULL UNIQUE,
+    PRIMARY KEY(group_id,event_id),
+    FOREIGN KEY(group_id,event_id) REFERENCES group_events(group_id,event_id) ON DELETE CASCADE
+);
+"""
+_REVIEWED_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+_REVIEWED_FIELDS = {"version","group","participant","last_seq","digest"}
+_REVIEWED_CONTEXT_BYTES = 48 * 1024
+
+
+def _reviewed_json(value):
+    return json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False)
+
+
+def _reviewed_validate(group_id,participant):
+    try:
+        check_id(group_id,"group")
+        check_id(participant,"participant")
+    except RelayError:
+        raise ReviewedTurnError("INVALID_PROOF") from None
+
+
+def _reviewed_group(db,group_id,participant):
+    try:g=get_group(db,group_id)
+    except RelayError:raise ReviewedTurnError("INVALID_PROOF") from None
+    if participant not in g["members"]:
+        raise ReviewedTurnError("INVALID_PROOF")
+    return g
+
+
+def _reviewed_managed(db,g):
+    return db.execute(
+        "SELECT 1 FROM group_events WHERE group_id=? AND author=? AND kind='message' AND event_id IN (?,?,?)",
+        (g["id"],g["moderator"],*_MANAGED_FINALS)).fetchone() is not None
+
+
+def _reviewed_snapshot(db,g,participant,limit=None):
+    """Hash the complete group snapshot with framed canonical records.
+
+    The hash is independent of display limit and includes all full event fields,
+    including IDs, sequence, author, kind, body and timestamp.
+    """
+    h=hashlib.sha256(b"agent-postbox-reviewed-turn-v1\x00")
+    def frame(value):
+        encoded=_reviewed_json(value).encode("utf-8")
+        h.update(len(encoded).to_bytes(8,"big"));h.update(encoded)
+    frame({"group":g,"participant":participant})
+    kickoff=None
+    recent=deque(maxlen=limit) if limit is not None else None
+    other_count=0;last_seq=0
+    for row in db.execute("SELECT * FROM group_events WHERE group_id=? ORDER BY seq",(g["id"],)):
+        event=dict(row)
+        frame(event)
+        last_seq=event["seq"]
+        if event["kind"]=="kickoff":
+            if kickoff is not None:raise ReviewedTurnError("INVALID_PROOF")
+            kickoff=event
+        else:
+            other_count+=1
+            if recent is not None:recent.append(event)
+    if kickoff is None:raise ReviewedTurnError("INVALID_PROOF")
+    proof={"version":1,"group":g["id"],"participant":participant,"last_seq":last_seq,"digest":h.hexdigest()}
+    if recent is None:return proof,None,0
+    size=len(kickoff["body"].encode("utf-8"))+sum(len(e["body"].encode("utf-8")) for e in recent)
+    while recent and size>_REVIEWED_CONTEXT_BYTES:
+        size-=len(recent.popleft()["body"].encode("utf-8"))
+    omitted=other_count-len(recent)
+    events=[{"seq":e["seq"],"author":e["author"],"kind":e["kind"],"body":e["body"]}
+            for e in (kickoff,*recent)]
+    context={"topic":g["topic"],"members":g["members"],"participant":participant,
+             "role":g["members"][participant],"events":events,"earlier_messages_omitted":omitted>0}
+    return proof,context,omitted
+
+
+def group_read_reviewed(db,group_id,participant,*,limit=100):
+    """Return the ordinary untrusted context and a full, role-bound read proof."""
+    _reviewed_validate(group_id,participant)
+    if type(limit) is not int or not 1<=limit<=100:
+        raise ReviewedTurnError("INVALID_PROOF")
+    db.execute("BEGIN")
+    try:
+        g=_reviewed_group(db,group_id,participant)
+        if g["closed"] or _reviewed_managed(db,g):raise ReviewedTurnError("INVALID_PROOF")
+        proof,context,omitted=_reviewed_snapshot(db,g,participant,limit)
+        return {"context":context,"read_proof":proof,"earlier_messages_omitted":omitted}
+    finally:db.execute("ROLLBACK")
+
+
+def _reviewed_proof(read_proof,group_id,participant):
+    if not isinstance(read_proof,dict) or set(read_proof)!=_REVIEWED_FIELDS:
+        raise ReviewedTurnError("INVALID_PROOF")
+    proof=dict(read_proof)
+    if (type(proof["version"]) is not int or proof["version"]!=1 or proof["group"]!=group_id
+            or proof["participant"]!=participant or type(proof["last_seq"]) is not int
+            or not 1<=proof["last_seq"]<=2**63-1 or not isinstance(proof["digest"],str)
+            or not _REVIEWED_DIGEST.fullmatch(proof["digest"])):
+        raise ReviewedTurnError("INVALID_PROOF")
+    return proof
+
+
+def _reviewed_receipt_id(event_id,body,proof):
+    raw=_reviewed_json({"type":"agent-postbox-reviewed-receipt-v1","event_id":event_id,
+                        "body":body,"read_proof":proof}).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _reviewed_existing_receipt(db,group_id,event_id):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='reviewed_group_receipts'").fetchone():
+        return db.execute("SELECT proof_json, receipt_id FROM reviewed_group_receipts WHERE group_id=? AND event_id=?",
+                          (group_id,event_id)).fetchone()
+    return None
+
+
+def _reviewed_store_receipt(db,group_id,event_id,proof_json,receipt_id):
+    db.execute(_REVIEWED_RECEIPTS)
+    db.execute("INSERT INTO reviewed_group_receipts(group_id,event_id,proof_json,receipt_id) VALUES(?,?,?,?)",
+               (group_id,event_id,proof_json,receipt_id))
+
+
+def group_compare_and_post(db,group_id,event_id,author,body,read_proof):
+    """Atomic ordinary-group post, with a durable exact replay receipt.
+
+    Same-ID replay is checked before current snapshot freshness. A new ID must
+    compare successfully in the same write transaction as the insert/receipt.
+    """
+    _reviewed_validate(group_id,author)
+    try:
+        check_id(event_id,"event ID");check_text(body,"message")
+        if reserved_group_event(event_id):raise RelayError("reserved")
+    except RelayError:raise ReviewedTurnError("INVALID_PROOF") from None
+    proof=_reviewed_proof(read_proof,group_id,author)
+    proof_json=_reviewed_json(proof)
+    receipt_id=_reviewed_receipt_id(event_id,body,proof)
+    with write(db):
+        g=_reviewed_group(db,group_id,author)
+        existing=db.execute("SELECT * FROM group_events WHERE group_id=? AND event_id=?",(group_id,event_id)).fetchone()
+        receipt=_reviewed_existing_receipt(db,group_id,event_id)
+        if existing is not None or receipt is not None:
+            if (existing is None or receipt is None or
+                    (existing["author"],existing["kind"],existing["body"])!=(author,"message",body) or
+                    (receipt["proof_json"],receipt["receipt_id"])!=(proof_json,receipt_id)):
+                raise ReviewedTurnError("CONFLICT")
+            return {"created":False,"event":dict(existing),"read_proof":proof,"receipt_id":receipt_id}
+        if _reviewed_managed(db,g):raise ReviewedTurnError("INVALID_PROOF")
+        if g["closed"]:raise ReviewedTurnError("STALE")
+        current,_,_=_reviewed_snapshot(db,g,author)
+        if current!=proof:raise ReviewedTurnError("STALE")
+        result=_message_locked(db,group_id,event_id,author,body)
+        if not result["created"]:raise ReviewedTurnError("CONFLICT")
+        _reviewed_store_receipt(db,group_id,event_id,proof_json,receipt_id)
+        return {**result,"read_proof":proof,"receipt_id":receipt_id}
 
 
 def group_view(db, group_id, after=0, limit=100):
