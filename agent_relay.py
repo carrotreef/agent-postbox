@@ -857,6 +857,18 @@ def parser():
         body = gp.add_mutually_exclusive_group(required=True)
         body.add_argument("--body")
         body.add_argument("--body-file")
+    reviewed_read = commands.add_parser("group-read-reviewed", help="read an ordinary group with a freshness proof")
+    reviewed_read.add_argument("group")
+    reviewed_read.add_argument("--for", dest="participant", required=True)
+    reviewed_read.add_argument("--limit", type=int, default=100)
+    reviewed_post = commands.add_parser("group-post-reviewed", help="atomically post against a reviewed snapshot")
+    reviewed_post.add_argument("group")
+    reviewed_post.add_argument("--from", dest="author", required=True)
+    reviewed_post.add_argument("--id", dest="event_id", required=True)
+    reviewed_post.add_argument("--proof-file", required=True, help="UTF-8 JSON read_proof object, not entire read result")
+    body = reviewed_post.add_mutually_exclusive_group(required=True)
+    body.add_argument("--body")
+    body.add_argument("--body-file")
     kickoff = gc.add_mutually_exclusive_group(required=True)
     kickoff.add_argument("--body")
     kickoff.add_argument("--body-file")
@@ -909,6 +921,15 @@ def main(argv=None):
             elif cmd in ("group-post", "group-conclude"):
                 body = args.body if args.body is not None else read_bounded(args.body_file, MAX_TEXT)
                 value = group_post(db, args.group, args.event_id, args.author, body, conclude=cmd == "group-conclude")
+            elif cmd == "group-read-reviewed":
+                value = group_read_reviewed(db, args.group, args.participant, limit=args.limit)
+            elif cmd == "group-post-reviewed":
+                body = args.body if args.body is not None else read_bounded(args.body_file, MAX_TEXT)
+                try:
+                    proof = json.loads(read_bounded(args.proof_file, 2048), object_pairs_hook=unique_pairs)
+                except (ValueError, UnicodeError, RecursionError, RelayError, OSError):
+                    raise ReviewedTurnError("INVALID_PROOF") from None
+                value = group_compare_and_post(db, args.group, args.event_id, args.author, body, proof)
             elif cmd == "group-view":
                 value = group_view(db, args.group, args.after, args.limit)
             elif cmd == "group-prompt":
@@ -926,6 +947,9 @@ def main(argv=None):
         else:
             output(value)
         return 3 if args.command == "claim" and value is None else 0
+    except ReviewedTurnError as exc:
+        print(f"agent-relay: {exc.code}", file=sys.stderr)
+        return 2
     except (RelayError, OSError, UnicodeError, sqlite3.Error, ValueError, RecursionError) as exc:
         # Avoid echoing body contents or untrusted JSON fragments in errors.
         detail = str(exc) if isinstance(exc, RelayError) else type(exc).__name__

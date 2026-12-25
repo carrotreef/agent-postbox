@@ -41,4 +41,5 @@ jobs:
       - name: MCP bridge tests
         run: |
           python -m unittest discover -s tests -p test_postbox_mcp.py -v
+          python -m unittest discover -s tests -p test_reviewed_adapters.py -v
           python -m unittest discover -s tests -p test_handoff.py -v

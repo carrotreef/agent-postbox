@@ -35,3 +35,35 @@ not role authentication or evidence that a participant actually read the
 context. The caller must present the reviewed context and obtain its own human
 authorization. Use separate connections and no outer transaction when invoking
 these functions.
+
+## Optional MCP / bundled Skill interface
+
+For an ordinary open group, add `--reviewed` to the usual local MCP
+`postbox_mcp.py --db PATH --group GROUP --participant NAME --write` command.
+Do not combine it with `--handoff-turn`. Omit `--write` for read-only
+inspection. In reviewed mode the existing `read_group` tool returns the
+context, exact read proof and omission count. The `post_message` tool requires
+`turn_id`, `message`, and `read_proof`. Its successful response includes
+`created`, `seq`, `event_id`, `participant`, `read_proof`, and
+`receipt_id`. STALE, CONFLICT, INVALID_PROOF are MCP tool errors; an
+uncertain write needs an exact replay, not a new ID.
+
+For a local Skill, use the installed CLI or the bundled standalone Python:
+
+```sh
+agent-postbox --db fixture.sqlite3 group-read-reviewed review --for solver
+agent-postbox --db fixture.sqlite3 group-post-reviewed review --from solver --id turn-001 --proof-file proof.json --body-file approved-response.txt
+```
+
+Save only the returned read_proof object in proof.json (UTF-8 JSON).
+Review context and count of omitted messages, and get human approval before
+posting. On STALE reread, reconsider and get approval of the new proposed
+text with a fresh attempt ID. On an uncertain response retry exactly the
+original ID, proof and UTF-8 body. Do not fall back to ordinary posting.
+Read proof freshness does not authenticate a role or establish that the
+agent read omitted context. Older ordinary clients are not forced to use
+reviewed mode.
+
+The regression suite exercises real extracted Skill CLI and separate MCP
+stdio processes with a synthetic mailbox; it does not attest that a vendor
+desktop client imported the bundle or performed model inference.
