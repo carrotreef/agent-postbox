@@ -47,6 +47,10 @@ For an existing mailbox, use `python postbox_ui.py --db mailbox.sqlite3` (read-o
 This release creates schema v3 mailboxes. The first write-capable open of a v1 or v2 mailbox upgrades it in one transaction, preserving existing messages, group events and available completion receipts. Read-only inspection does not migrate. Before upgrading, stop older writers and make a consistent SQLite backup (using SQLite's backup API, not a copy of a live WAL database). Update all installed Skill ZIPs and MCP clients together. Older clients reject the upgraded mailbox; already-open old connections cannot write group events or group state after migration. To roll back, restore the pre-upgrade backup to a separate file and use matching legacy clients; new v3 writes are not part of that backup. Historical non-moderator plan-like messages remain visible as ordinary text; ambiguous legacy moderator plan markers require review rather than rewriting history.
 
 
+## Evidence-gated acceptance
+
+Run the fixed, offline quantity-boundary fixture to review an artifact, bind an objection to its revision and SHA-256, verify the correction independently, and close only accepted work. See [Evidence acceptance](docs/evidence-gate.md).
+
 ## From one kickoff to task assignment and bug feedback
 
 ```sh

@@ -349,6 +349,13 @@ def get_group(db, group_id):
 
 
 def group_create(db, group_id, topic, moderator, members, body):
+    with write(db):
+        return _group_create_locked(db,group_id,topic,moderator,members,body)
+
+
+def _group_create_locked(db, group_id, topic, moderator, members, body):
+    if not db.in_transaction:
+        raise RelayError("group creation requires a write transaction")
     check_id(group_id, "group")
     check_id(moderator, "moderator")
     check_text(topic, "topic")
@@ -364,23 +371,22 @@ def group_create(db, group_id, topic, moderator, members, body):
         if member in roles or role == "moderator":
             raise RelayError("moderator is automatically assigned; names must be unique")
         roles[member] = role
-    with write(db):
-        old = db.execute("SELECT id FROM groups WHERE id=?", (group_id,)).fetchone()
-        if old is not None:
-            g = get_group(db, group_id)
-            kickoff = db.execute(
-                "SELECT body FROM group_events WHERE group_id=? AND kind='kickoff'", (group_id,)
-            ).fetchone()
-            if (g["topic"], g["moderator"], g["members"], kickoff["body"]) != (topic, moderator, roles, body):
-                raise RelayError("group ID already exists with different content")
-            return {"created": False, "group": g}
-        now = time.time()
-        db.execute("INSERT INTO groups(id,topic,moderator,members,created_at) VALUES(?,?,?,?,?)",
-                   (group_id, topic, moderator, json.dumps(roles, sort_keys=True), now))
-        db.execute("""INSERT INTO group_events(group_id,event_id,author,kind,body,created_at)
-                      VALUES(?,?,?,?,?,?)""",
-                   (group_id, "kickoff", moderator, "kickoff", body, now))
-        return {"created": True, "group": get_group(db, group_id)}
+    old = db.execute("SELECT id FROM groups WHERE id=?", (group_id,)).fetchone()
+    if old is not None:
+        g = get_group(db, group_id)
+        kickoff = db.execute(
+            "SELECT body FROM group_events WHERE group_id=? AND kind='kickoff'", (group_id,)
+        ).fetchone()
+        if (g["topic"], g["moderator"], g["members"], kickoff["body"]) != (topic, moderator, roles, body):
+            raise RelayError("group ID already exists with different content")
+        return {"created": False, "group": g}
+    now = time.time()
+    db.execute("INSERT INTO groups(id,topic,moderator,members,created_at) VALUES(?,?,?,?,?)",
+               (group_id, topic, moderator, json.dumps(roles, sort_keys=True), now))
+    db.execute("""INSERT INTO group_events(group_id,event_id,author,kind,body,created_at)
+                  VALUES(?,?,?,?,?,?)""",
+               (group_id, "kickoff", moderator, "kickoff", body, now))
+    return {"created": True, "group": get_group(db, group_id)}
 
 
 # Managed conclusions belong to their verified controller, not to generic
