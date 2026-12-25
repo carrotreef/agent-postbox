@@ -202,14 +202,23 @@ def rpc_exchange(executable, digest, workspace):
                 if raw is None:
                     break
                 value=parse_json(raw)
+                # Official v0.180.0 ServerNotificationEnvelope includes an
+                # optional emission timestamp (legacy envelopes omit it).
+                # Only exact notification shapes and nonnegative integer
+                # timestamps qualify; the existing method allowlist still
+                # applies. A request or response can never use this exception.
+                notification = (isinstance(value,dict) and isinstance(value.get("method"),str)
+                    and isinstance(value.get("params"),dict)
+                    and (set(value)=={"method","params"} or
+                         (set(value)=={"method","params","emittedAtMs"}
+                          and type(value["emittedAtMs"]) is int and value["emittedAtMs"]>=0)))
                 # Notifications cannot authorize any action. Unexpected
                 # messages including approval or login requests stop the probe.
                 # v0.180.0 queues this snapshot after initialize. Accept
                 # only one disabled, unenrolled snapshot before the first
                 # account response. Identity fields are type-checked, never
                 # retained in evidence or used to send a remote-control RPC.
-                if (isinstance(value,dict) and set(value)=={"method","params"}
-                        and value["method"]=="remoteControl/status/changed"):
+                if notification and value["method"]=="remoteControl/status/changed":
                     params=value["params"]
                     if (id!=1 or startup_remote_disabled or not isinstance(params,dict)
                             or set(params)!={"status","serverName","installationId","environmentId"}
@@ -219,8 +228,7 @@ def rpc_exchange(executable, digest, workspace):
                         raise relay.RelayError("Codex remote-control startup state unconfirmed")
                     startup_remote_disabled=True
                     continue
-                if (isinstance(value,dict) and set(value)=={"method","params"}
-                        and value["method"] in {"account/updated","account/rateLimits/updated"}):
+                if notification and value["method"] in {"account/updated","account/rateLimits/updated"}:
                     continue
                 if (not isinstance(value,dict) or set(value)!={"id","result"} or
                         type(value["id"]) is not int or value["id"]!=id or not isinstance(value["result"],dict)):

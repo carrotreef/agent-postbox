@@ -138,6 +138,38 @@ class OfficialProbeTests(unittest.TestCase):
             with self.assertRaises(relay.RelayError):
                 cli.rpc_exchange(self.exe,self.config["sha256"],self.directory)
 
+    def test_codex_optional_timestamp_only_on_known_notifications(self):
+        remote={"method":"remoteControl/status/changed","params":{
+            "status":"disabled","serverName":"fixture-host","installationId":"fixture-install","environmentId":None}}
+        auth={"method":"account/updated","params":{"authMode":"chatgpt","planType":"plus"}}
+        limits={"method":"account/rateLimits/updated","params":{"rateLimits":{}}}
+        def fixture(notes):
+            insert=chr(10)+'    if method=="account/read":'+chr(10)
+            for value in notes:
+                insert+="        print("+repr(json.dumps(value))+",flush=True)"+chr(10)
+            return RPC.replace('    if method=="initialized":',insert+'    if method=="initialized":',1)
+        for timestamp in (0,123456789):
+            notes=[r|{"emittedAtMs":timestamp} for r in (remote,auth,limits)]
+            (self.directory/"app-server").write_text(fixture(notes),encoding="utf8")
+            result=cli.rpc_exchange(self.exe,self.config["sha256"],self.directory)
+            self.assertEqual(len(result),3)
+        for bad in (-1,True,1.5,"1",None):
+            for note in (remote,auth):
+                (self.directory/"app-server").write_text(fixture([note|{"emittedAtMs":bad}]),encoding="utf8")
+                with self.assertRaises(relay.RelayError):
+                    cli.rpc_exchange(self.exe,self.config["sha256"],self.directory)
+        for note in (remote|{"emittedAtMs":1,"extra":True},
+                     remote|{"emittedAtMs":1,"id":7},
+                     remote|{"emittedAtMs":1,"params":remote["params"]|{"status":"connected"}},
+                     {"method":"unknown/status","params":{},"emittedAtMs":1},
+                     {"method":"warning","params":{},"emittedAtMs":1},
+                     {"method":"account/login/start","params":{},"emittedAtMs":1},
+                     {"id":1,"result":{},"emittedAtMs":1},
+                     auth|{"emittedAtMs":1,"params":None}):
+            (self.directory/"app-server").write_text(fixture([note]),encoding="utf8")
+            with self.assertRaises(relay.RelayError):
+                cli.rpc_exchange(self.exe,self.config["sha256"],self.directory)
+
     def test_invalid_status_and_malformed_quota(self):
         for raw in (b'{"status":"SUCCESS","status":"ERROR"}',b'{"status":"ERROR"}',
                     json.dumps(USAGE|{"response":"Gemini Models\tWeekly Limit Remaining\t101%\t"}).encode(),
