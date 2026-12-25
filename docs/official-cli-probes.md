@@ -1,0 +1,45 @@
+# Official CLI evidence probes
+
+Run an explicit, read-only status check for an existing, normally authenticated CLI. No provider turn is executed, no login is initiated, and no account identifiers or raw diagnostics are returned. The operator supplies a private local configuration (not a repository file):
+
+```json
+{
+  "version": 1,
+  "executable": "/absolute/path/to/official-executable",
+  "sha256": "REPLACE_WITH_THE_EXECUTABLE_SHA256",
+  "workspace": "/absolute/path/to/private-local-probe-parent",
+  "approved_models": ["REPLACE_WITH_OFFICIAL_MODEL_ID"]
+}
+```
+
+Use an existing local directory reserved for temporary probes. Verify the executable and select a model through the provider's official client. The probe rechecks the executable hash before each invocation, uses a fresh temporary working directory, and does not modify the user's global client settings. The official client may maintain its own normal caches.
+
+    python official_cli.py antigravity --config private-probe.json --model MODEL_ID
+    python official_cli.py codex --config private-probe.json --model MODEL_ID
+
+Installed entry: `agent-postbox-provider-probe`. The returned evidence is deliberately separate from the handoff status contract:
+
+| Provider | Read-only evidence | Remaining gate |
+| --- | --- | --- |
+| Antigravity CLI | login status command exit, listed model, quota windows and positive selected Gemini family windows when present | Official session `useG1Credits:false` disables automatic AI-credit fallback. The probe does not run or attest an actual session; account binding, effective tool isolation, and an enforceable bound on one model turn remain unconfirmed. |
+| Codex CLI | App-server ChatGPT account type, matching subscription plan, positive included quota windows, no current credit balance and listed nonhidden model, where returned | A snapshot of zero extra credits is useful but is not an enforced per-turn maximum or a reservation of included allowance. We have not independently established a hard bound and effective no-overage policy for the exact selected model and session. |
+| DeepSeek Harness | Disabled in this adapter | Paid-balance use requires its own explicitly approved budget mechanism before automation. |
+
+For Antigravity, the fixed operations are `login --status`, `usage --json`, and `models`. For Codex, the stdio app-server sends only initialize/initialized and the three read-only account, limit, and model-list methods; no authentication or thread/turn method is sent. A successful snapshot still returns status=blocked. Missing/unknown responses, stderr, executable changes or timeouts stop the probe. Account names, email, diagnostics and raw model outputs stay out of its summary.
+
+## Handoff adapter entry points
+
+The three files in `providers/` are compatible with the two-argument status/turn interface in [provider handoff](provider-handoff.md). After installing this version of the Python package, an operator may copy the reviewed scripts to their private adapter directory and calculate the expected file hashes. Their status always returns BLOCKED; their turn always refuses execution. They are not live provider adapters. Use the explicit probe above to examine availability evidence separately.
+
+`official_cli.scoped_preview` is an offline construction function, not a dispatch command. It reconstructs the known Postbox MCP executable/arguments from an active, exact role reservation. For Antigravity it constructs the scoped workspace MCP settings and reviewed fixed session command with credit fallback off; for Codex it returns an MCP configuration fragment, not a runnable turn command. No files are written or processes started by this function. Both previews are blocked until the live policy gates are independently established. Structured completion parsers report terminal evidence only; they intentionally never assert a verified contribution. The supervisor must independently confirm the exact SQLite event.
+
+## Verification
+
+The tests use a synthetic local Python executable to exercise real subprocess boundaries, fixed status commands, the stdio JSON-RPC sequence, timeout and unexpected-message handling. They also exercise model/path allowlists, preview scope, actual blocked command entry points and response parsers. No real account is queried or model invoked by these tests.
+
+Official interface references:
+- [Antigravity CLI headless](https://antigravity.google/docs/cli/headless/)
+- [Antigravity CLI model quotas](https://antigravity.google/docs/cli/commands/usage/)
+- [Antigravity credit controls](https://antigravity.google/docs/cli/credits/)
+- [Antigravity MCP workspace configuration](https://antigravity.google/docs/mcp/)
+- [Codex app-server protocol](https://learn.chatgpt.com/docs/app-server)
