@@ -401,12 +401,11 @@ def finalize(db, group_id, conclusion):
         if group["closed"]:
             prior = rows[-1]
             if prior["event_id"] == FINAL_EVENT and prior["body"] == body:
+                relay._conclude_locked(db,group_id,FINAL_EVENT,group["moderator"],body,managed_plan=PLAN_EVENT)
                 return {"group": group_id, "closed": True, "created": False, "unresolved": unresolved}
             raise relay.RelayError("group already finalized differently")
-        db.execute("""INSERT INTO group_events(group_id,event_id,author,kind,body,created_at)
-                      VALUES(?,?,?,?,?,?)""", (group_id, FINAL_EVENT, group["moderator"], "conclusion", body, time.time()))
-        db.execute("UPDATE groups SET closed=1 WHERE id=?", (group_id,))
-        return {"group": group_id, "closed": True, "created": True, "unresolved": unresolved}
+        result = relay._conclude_locked(db,group_id,FINAL_EVENT,group["moderator"],body,managed_plan=PLAN_EVENT)
+        return {"group": group_id, "closed": True, "created": result["created"], "unresolved": unresolved}
 
 
 def dispatch_atomically(db, group_id, expected, moderator, proposal, allowed, limit, fingerprint, source=None):

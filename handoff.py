@@ -176,6 +176,42 @@ def adapter_turn(directory, config, choice, request):
         raise relay.RelayError("provider status changed")
 
 
+def finalize(db, group_id, expected, contribution):
+    """Verify the exact ordered three-role prefix and close atomically."""
+    relay.check_text(contribution,"handoff conclusion")
+    with relay.write(db):
+        group,rows,config,choices,n=plan(db,group_id)
+        if group["closed"]:
+            local.marker(rows[-1],"handoff-conclusion",MODERATOR,"conclusion",contribution)
+            prefix=rows[:-1]
+        else:
+            prefix=rows
+        if prefix!=expected or len(prefix)!=n+3*len(ROLES):
+            raise relay.RelayError("handoff transcript changed or unfinished")
+        for i,role in enumerate(ROLES):
+            reserve,post,accepted=prefix[n+i*3:n+i*3+3]
+            try:
+                data=json.loads(reserve["body"],object_pairs_hook=relay.unique_pairs)
+                turn_id=data["turn_id"]
+                match=TURN.fullmatch(turn_id)
+                if (not match or match.group(1)!=role or data!={"role":role,"turn_id":turn_id,**choices[role]}
+                        or reserve["body"]!=local.canonical(data)):
+                    raise ValueError
+            except (ValueError,TypeError,KeyError):
+                raise relay.RelayError("invalid ordered handoff reservation") from None
+            reservation(reserve,role,turn_id)
+            local.marker(post,turn_id.replace("handoff-turn.","handoff-post.",1),role,"message")
+            relay.check_text(post["body"],"handoff contribution")
+            if len(post["body"].encode("utf8"))>4096:
+                raise relay.RelayError("handoff contribution exceeds byte limit")
+            local.marker(accepted,f"handoff-accepted.{role}",MODERATOR,"message",
+                         f"{role}: verified one scoped contribution.")
+        if contribution!=post["body"]:
+            raise relay.RelayError("handoff conclusion differs from verified synthesizer contribution")
+        result=relay._conclude_locked(db,group_id,"handoff-conclusion",MODERATOR,contribution,managed_plan=PLAN)
+        return {"group":group_id,"closed":True,"created":result["created"]}
+
+
 def run(path, group_id, directory, *, runner=adapter_turn):
     # A previously reserved turn is never re-launched, even if no worker remains.
     with relay.connect(path) as db:
@@ -231,7 +267,7 @@ def run(path, group_id, directory, *, runner=adapter_turn):
                 local.append_checked(db,group_id,current,f"handoff-error.{role}",MODERATOR,"message",
                                      f"@user {role}: {reason}; inspect the transcript before proceeding. No automatic retry.")
                 raise relay.RelayError("handoff paused; inspect the group") from None
-        local.append_checked(db,group_id,rows,"handoff-conclusion",MODERATOR,"conclusion",contribution)
+        finalize(db,group_id,rows,contribution)
         return {"group":group_id,"closed":True,"verified_contributions":3}
 
 

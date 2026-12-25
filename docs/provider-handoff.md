@@ -1,6 +1,6 @@
 # Three-role provider handoff
 
-A group starts with one task, then the solver proposes, critic checks it, and synthesizer summarizes. Each role uses the operator's approved provider/model pair and reads the same local discussion. The controller checks the database independently before moving to the next role. The third verified contribution becomes the conclusion; conversation closure is not a correctness score.
+A group starts with one task, then the solver proposes, critic checks it, and synthesizer summarizes. Each role uses the operator's approved provider/model pair and reads the same local discussion. The controller checks the database independently before moving to the next role. The third verified contribution becomes the conclusion; conversation closure is not a correctness score. Generic group-conclude calls cannot finalize a managed group. The controller checks the exact three-role reservation, contribution and acceptance order under the same write transaction that closes the group; a changed prefix or different final text is rejected, while an identical controller retry is idempotent. Reserved handoff events cannot be created through ordinary group-post. Local filesystem/SQLite access is not a role-authentication boundary.
 
 ## Prepare and choose models
 

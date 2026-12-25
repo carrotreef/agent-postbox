@@ -367,6 +367,57 @@ def group_create(db, group_id, topic, moderator, members, body):
         return {"created": True, "group": get_group(db, group_id)}
 
 
+# Managed conclusions belong to their verified controller, not to generic
+# role labels. This is a normal API invariant, not authentication against
+# arbitrary local SQLite writes.
+_MANAGED_FINALS = {"workflow-plan-v1": "workflow-final-v1",
+                   "local-plan-v1": "local-turn.final",
+                   "handoff-plan-v1": "handoff-conclusion"}
+
+
+def _handoff_reserved(event_id):
+    return event_id in {"handoff-plan-v1","handoff-conclusion"} or event_id.startswith((
+        "handoff-selection.","handoff-reserve.","handoff-post.","handoff-accepted.","handoff-error."))
+
+
+def _conclude_locked(db, group_id, event_id, author, body, *, managed_plan=None):
+    """Single conclusion writer. Controllers validate state in this same write transaction."""
+    if not db.in_transaction:
+        raise RelayError("conclusion requires a write transaction")
+    check_id(event_id, "event ID")
+    check_id(author, "author")
+    check_text(body, "conclusion")
+    if event_id == "kickoff":
+        raise RelayError("the kickoff event ID is reserved")
+    group = get_group(db, group_id)
+    if author != group["moderator"]:
+        raise RelayError("only the assigned moderator may conclude")
+    plans = {r["event_id"] for r in db.execute(
+        "SELECT event_id FROM group_events WHERE group_id=? AND event_id IN (?,?,?)",
+        (group_id, *_MANAGED_FINALS))}
+    if managed_plan is None:
+        if plans:
+            raise RelayError("managed group requires its verified controller conclusion")
+        if _handoff_reserved(event_id):
+            raise RelayError("handoff event IDs are reserved")
+    elif plans != {managed_plan} or _MANAGED_FINALS.get(managed_plan) != event_id:
+        raise RelayError("managed conclusion route does not match the group plan")
+    old = db.execute("SELECT * FROM group_events WHERE group_id=? AND event_id=?",
+                     (group_id,event_id)).fetchone()
+    if old is not None:
+        if group["closed"] and (old["author"],old["kind"],old["body"]) == (author,"conclusion",body):
+            return {"created":False,"event":dict(old)}
+        raise RelayError("event ID already exists with different content")
+    if group["closed"]:
+        raise RelayError("discussion has concluded; create a new group for further work")
+    cursor = db.execute("""INSERT INTO group_events(group_id,event_id,author,kind,body,created_at)
+                           VALUES(?,?,?,?,?,?)""",
+                        (group_id,event_id,author,"conclusion",body,time.time()))
+    db.execute("UPDATE groups SET closed=1 WHERE id=?",(group_id,))
+    return {"created":True,"event":dict(db.execute(
+        "SELECT * FROM group_events WHERE seq=?",(cursor.lastrowid,)).fetchone())}
+
+
 def group_post(db, group_id, event_id, author, body, *, conclude=False):
     check_id(event_id, "event ID")
     check_id(author, "author")
@@ -375,11 +426,13 @@ def group_post(db, group_id, event_id, author, body, *, conclude=False):
     if event_id == "kickoff":
         raise RelayError("the kickoff event ID is reserved")
     with write(db):
+        if conclude:
+            return _conclude_locked(db,group_id,event_id,author,body)
+        if _handoff_reserved(event_id):
+            raise RelayError("handoff event IDs are reserved")
         g = get_group(db, group_id)
         if author not in g["members"]:
             raise RelayError("author is not an assigned participant")
-        if conclude and author != g["moderator"]:
-            raise RelayError("only the assigned moderator may conclude")
         old = db.execute("SELECT * FROM group_events WHERE group_id=? AND event_id=?",
                          (group_id, event_id)).fetchone()
         if old is not None:
@@ -391,8 +444,6 @@ def group_post(db, group_id, event_id, author, body, *, conclude=False):
         cursor = db.execute("""INSERT INTO group_events(group_id,event_id,author,kind,body,created_at)
                                VALUES(?,?,?,?,?,?)""",
                             (group_id, event_id, author, kind, body, time.time()))
-        if conclude:
-            db.execute("UPDATE groups SET closed=1 WHERE id=?", (group_id,))
         row = db.execute("SELECT * FROM group_events WHERE seq=?", (cursor.lastrowid,)).fetchone()
         return {"created": True, "event": dict(row)}
 

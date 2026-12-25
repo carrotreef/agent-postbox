@@ -1179,18 +1179,10 @@ class Handler(BaseHTTPRequestHandler):
                 if form["confirm"] != "close":
                     raise RequestError(400, "Explicit close confirmation is required.")
                 group = relay.get_group(db, form["group"])
-                if db.execute("SELECT 1 FROM group_events WHERE group_id=? AND event_id='workflow-plan-v1'",
-                              (form["group"],)).fetchone():
-                    raise RequestError(409, "Workflow-managed group: use the validated workflow finalize command.")
                 if reserved_group_event(form["event_id"]):
                     raise RequestError(400, "Controller event IDs are reserved.")
-                require_manual_ui_group(db, form["group"])
-                # Connection-local trigger closes the race with a concurrent workflow plan insert.
-                # It is TEMP, changes no persistent schema, and core group_post stays transactional.
-                db.execute("""CREATE TEMP TRIGGER prevent_workflow_close BEFORE INSERT ON main.group_events
-                    WHEN NEW.kind='conclusion' AND EXISTS(
-                        SELECT 1 FROM main.group_events WHERE group_id=NEW.group_id AND event_id='workflow-plan-v1'
-                    ) BEGIN SELECT RAISE(ABORT, 'workflow-managed close denied'); END""")
+                # Core group_post checks the managed plan under its write
+                # transaction; no separate UI read/trigger can race closure.
                 relay.group_post(db, form["group"], form["event_id"], group["moderator"], form["body"], conclude=True)
                 return url(group=form["group"])
             if action == "/task":
