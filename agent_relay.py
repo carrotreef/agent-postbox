@@ -18,7 +18,7 @@ from pathlib import Path
 VERSION = "0.1.0"
 MAX_TEXT = 16384
 MAX_ENVELOPE = 128 * 1024
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 HTML_EVENT_LIMIT = 1000
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
 FIELDS = ("id", "sender", "recipient", "body", "reply_to")
@@ -79,6 +79,14 @@ CREATE TABLE IF NOT EXISTS completion_receipts (
     token_hash TEXT NOT NULL
 );
 """
+# Connection capability protects group writes by clients opened before migration.
+# A version compatibility invariant, not authentication for raw SQLite.
+GROUP_WRITE_GUARDS = {
+    f"postbox_v3_{table}_{action.lower()}":
+        f"CREATE TRIGGER postbox_v3_{table}_{action.lower()} BEFORE {action} ON {table} "
+        "BEGIN SELECT postbox_group_schema_v3(); END;"
+    for table, action in (("groups","INSERT"),("groups","UPDATE"),("group_events","INSERT"))
+}
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS messages (
     id TEXT PRIMARY KEY,
@@ -118,6 +126,7 @@ CREATE TABLE IF NOT EXISTS group_events (
 CREATE INDEX IF NOT EXISTS group_events_order ON group_events(group_id,seq);
 CREATE INDEX IF NOT EXISTS messages_recipient
     ON messages (recipient, status, created_at, id);
+{chr(10).join(sql.replace("CREATE TRIGGER ", "CREATE TRIGGER IF NOT EXISTS ", 1) for sql in GROUP_WRITE_GUARDS.values())}
 PRAGMA application_id = 1095912537;
 PRAGMA user_version = {SCHEMA_VERSION};
 """
@@ -136,6 +145,7 @@ def connect(path, *, initialize=False):
         uri = path.as_uri() + "?mode=rw"
     db = sqlite3.connect(uri, uri=True, timeout=10, isolation_level=None)
     db.row_factory = sqlite3.Row
+    db.create_function("postbox_group_schema_v3", 0, lambda: 1)
     try:
         db.execute("PRAGMA synchronous=FULL")
         db.execute("PRAGMA foreign_keys=ON")
@@ -148,25 +158,31 @@ def connect(path, *, initialize=False):
             db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nCOMMIT;")
             version = db.execute("PRAGMA user_version").fetchone()[0]
             app_id = db.execute("PRAGMA application_id").fetchone()[0]
-        if version not in (1, SCHEMA_VERSION) or app_id != 1095912537:
+        if version not in (1, 2, SCHEMA_VERSION) or app_id != 1095912537:
             raise RelayError("database is not a supported Agent Relay mailbox")
         if db.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
             raise RelayError("database is not in WAL mode")
         db.execute("SELECT id, status, token FROM messages LIMIT 0")
         db.execute("SELECT id, moderator, closed FROM groups LIMIT 0")
-        if version == 1:
-            # Serialize concurrent first opens, and preserve all legacy records.
-            # Previously completed tokens were erased, so no receipt can be made.
+        if version < SCHEMA_VERSION:
+            # Serialize concurrent first opens, preserving all legacy records.
             with write(db):
                 current = db.execute("PRAGMA user_version").fetchone()[0]
-                if current == 1:
-                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='completion_receipts'").fetchone():
-                        raise RelayError("unexpected completion receipt table in v1 mailbox")
-                    db.execute(COMPLETION_SCHEMA)
+                if current in (1, 2):
+                    if current == 1:
+                        if db.execute("SELECT 1 FROM sqlite_master WHERE name='completion_receipts'").fetchone():
+                            raise RelayError("unexpected completion receipt table in v1 mailbox")
+                        db.execute(COMPLETION_SCHEMA)
+                    db.execute("SELECT message_id, token_hash FROM completion_receipts LIMIT 0")
+                    for sql in GROUP_WRITE_GUARDS.values():
+                        db.execute(sql)
                     db.execute(f"PRAGMA user_version={SCHEMA_VERSION:d}")
                 elif current != SCHEMA_VERSION:
                     raise RelayError("unsupported mailbox schema during migration")
         db.execute("SELECT message_id, token_hash FROM completion_receipts LIMIT 0")
+        guards = {r["name"] for r in db.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+        if not GROUP_WRITE_GUARDS.keys() <= guards:
+            raise RelayError("mailbox group write guards missing")
         yield db
     finally:
         db.close()
@@ -375,9 +391,11 @@ _MANAGED_FINALS = {"workflow-plan-v1": "workflow-final-v1",
                    "handoff-plan-v1": "handoff-conclusion"}
 
 
-def _handoff_reserved(event_id):
-    return event_id in {"handoff-plan-v1","handoff-conclusion"} or event_id.startswith((
-        "handoff-selection.","handoff-reserve.","handoff-post.","handoff-accepted.","handoff-error."))
+def reserved_group_event(event_id):
+    return event_id in {"kickoff", "workflow-plan-v1", "workflow-final-v1", "workflow-react-start-v1",
+                        "local-plan-v1", "handoff-plan-v1", "handoff-conclusion"} or event_id.startswith((
+        "wf-status.", "wf-react.", "local-attempt.", "local-turn.", "local-error.", "local-question.", "local-reply.",
+        "handoff-selection.", "handoff-reserve.", "handoff-post.", "handoff-accepted.", "handoff-error."))
 
 
 def _conclude_locked(db, group_id, event_id, author, body, *, managed_plan=None):
@@ -393,13 +411,13 @@ def _conclude_locked(db, group_id, event_id, author, body, *, managed_plan=None)
     if author != group["moderator"]:
         raise RelayError("only the assigned moderator may conclude")
     plans = {r["event_id"] for r in db.execute(
-        "SELECT event_id FROM group_events WHERE group_id=? AND event_id IN (?,?,?)",
-        (group_id, *_MANAGED_FINALS))}
+        "SELECT event_id FROM group_events WHERE group_id=? AND author=? AND kind='message' AND event_id IN (?,?,?)",
+        (group_id, group["moderator"], *_MANAGED_FINALS))}
     if managed_plan is None:
         if plans:
             raise RelayError("managed group requires its verified controller conclusion")
-        if _handoff_reserved(event_id):
-            raise RelayError("handoff event IDs are reserved")
+        if reserved_group_event(event_id):
+            raise RelayError("controller event IDs are reserved")
     elif plans != {managed_plan} or _MANAGED_FINALS.get(managed_plan) != event_id:
         raise RelayError("managed conclusion route does not match the group plan")
     old = db.execute("SELECT * FROM group_events WHERE group_id=? AND event_id=?",
@@ -422,30 +440,44 @@ def group_post(db, group_id, event_id, author, body, *, conclude=False):
     check_id(event_id, "event ID")
     check_id(author, "author")
     check_text(body, "conclusion" if conclude else "message")
-    kind = "conclusion" if conclude else "message"
-    if event_id == "kickoff":
-        raise RelayError("the kickoff event ID is reserved")
+    if reserved_group_event(event_id):
+        raise RelayError("controller event IDs are reserved")
     with write(db):
         if conclude:
             return _conclude_locked(db,group_id,event_id,author,body)
-        if _handoff_reserved(event_id):
-            raise RelayError("handoff event IDs are reserved")
-        g = get_group(db, group_id)
-        if author not in g["members"]:
-            raise RelayError("author is not an assigned participant")
-        old = db.execute("SELECT * FROM group_events WHERE group_id=? AND event_id=?",
-                         (group_id, event_id)).fetchone()
-        if old is not None:
-            if (old["author"], old["kind"], old["body"]) != (author, kind, body):
-                raise RelayError("event ID already exists with different content")
-            return {"created": False, "event": dict(old)}
-        if g["closed"]:
-            raise RelayError("discussion has concluded; create a new group for further work")
-        cursor = db.execute("""INSERT INTO group_events(group_id,event_id,author,kind,body,created_at)
-                               VALUES(?,?,?,?,?,?)""",
-                            (group_id, event_id, author, kind, body, time.time()))
-        row = db.execute("SELECT * FROM group_events WHERE seq=?", (cursor.lastrowid,)).fetchone()
-        return {"created": True, "event": dict(row)}
+        return _message_locked(db,group_id,event_id,author,body)
+
+
+def _controller_post(db, group_id, event_id, author, body):
+    """Internal controller/demo writer. Callers validate controller state."""
+    check_id(event_id, "event ID")
+    check_id(author, "author")
+    check_text(body, "message")
+    if event_id == "kickoff" or not reserved_group_event(event_id):
+        raise RelayError("invalid controller message ID")
+    with write(db):
+        return _message_locked(db,group_id,event_id,author,body)
+
+
+def _message_locked(db, group_id, event_id, author, body):
+    if not db.in_transaction:
+        raise RelayError("group message requires a write transaction")
+    g = get_group(db, group_id)
+    if author not in g["members"]:
+        raise RelayError("author is not an assigned participant")
+    old = db.execute("SELECT * FROM group_events WHERE group_id=? AND event_id=?",
+                     (group_id, event_id)).fetchone()
+    if old is not None:
+        if (old["author"], old["kind"], old["body"]) != (author, "message", body):
+            raise RelayError("event ID already exists with different content")
+        return {"created": False, "event": dict(old)}
+    if g["closed"]:
+        raise RelayError("discussion has concluded; create a new group for further work")
+    cursor = db.execute("""INSERT INTO group_events(group_id,event_id,author,kind,body,created_at)
+                           VALUES(?,?,?,?,?,?)""",
+                        (group_id, event_id, author, "message", body, time.time()))
+    row = db.execute("SELECT * FROM group_events WHERE seq=?", (cursor.lastrowid,)).fetchone()
+    return {"created": True, "event": dict(row)}
 
 
 def group_view(db, group_id, after=0, limit=100):

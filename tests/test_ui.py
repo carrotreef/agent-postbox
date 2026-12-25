@@ -434,14 +434,14 @@ class UITests(unittest.TestCase):
         prefix = "wf." + hashlib.sha256(b"workflow-test").hexdigest() + "."
         with relay.connect(self.path) as db:
             relay.group_create(db, "workflow-test", "Synthetic", "human", {"solver": "planner", "critic": "reviewer"}, "Kickoff")
-            relay.group_post(db, "workflow-test", "workflow-plan-v1", "human", "Synthetic plan receipt")
+            relay._controller_post(db, "workflow-test", "workflow-plan-v1", "human", "Synthetic plan receipt")
             relay.send(db, relay.make_envelope(prefix + "fix", "human", "solver", "Synthetic workflow task"))
             claimed = relay.claim(db, "solver", "workflow-test-worker")
             relay.finish(db, claimed["id"], claimed["token"], "failed", "Synthetic blocked status")
             status = {"version": 1, "event": "BLOCKED", "task_id": prefix + "fix", "recipient": "solver",
                       "status": "failed", "public_summary": "Synthetic blocked status"}
-            relay.group_post(db, "workflow-test", "wf-status.fix.blocked", "human", json.dumps(status))
-            relay.group_post(db, "workflow-test", "wf-react.solver", "solver", "Acknowledge blocker")
+            relay._controller_post(db, "workflow-test", "wf-status.fix.blocked", "human", json.dumps(status))
+            relay._controller_post(db, "workflow-test", "wf-react.solver", "solver", "Acknowledge blocker")
         page = self.request("/?group=workflow-test&lang=en")[1]
         self.assertIn("0 queued/claimed task(s)", page)
         self.assertIn("Result blocked for private review", page)
@@ -668,7 +668,7 @@ class UITests(unittest.TestCase):
         with relay.connect(self.path) as db:
             relay.group_post(db, "feature-review", "long-turn", "solver", long_text)
             relay.group_post(db, "feature-review", "unknown-json", "critic", '{"unknown":"ONLY_IN_RAW_DETAILS"}')
-            relay.group_post(db, "feature-review", "wf-status.bad.done", "human", '{"event":"TASK_DONE","bad":"<script>"}')
+            relay._controller_post(db, "feature-review", "wf-status.bad.done", "human", '{"event":"TASK_DONE","bad":"<script>"}')
         page = self.request("/?group=feature-review&lang=zh")[1]
         self.assertIn("原文节选", page)
         self.assertIn("查看完整原文", page)
@@ -716,7 +716,7 @@ class UITests(unittest.TestCase):
         with relay.connect(self.path) as db:
             body = {"version": 1, "event": "TASK_DONE", "task_id": prefix + "test", "recipient": "runner",
                     "status": "done", "public_summary": "FALSE_COMPLETION_CLAIM"}
-            relay.group_post(db, "feature-review", "wf-status.test.done", "human", json.dumps(body))
+            relay._controller_post(db, "feature-review", "wf-status.test.done", "human", json.dumps(body))
         page = self.request("/?group=feature-review")[1]
         self.assertIn("状态记录与当前信箱不一致", page)
         visible = re.findall(r'<p class="eventbody">(.*?)</p>', page, re.S)

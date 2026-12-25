@@ -43,3 +43,5 @@ Exit 3 means there is no eligible task; stop. A successful claim returns a task 
 ## Boundaries
 
 Same-host local disk only for a live mailbox; do not sync a SQLite database through Git or cloud storage. Agent names are role labels, not authentication. Never request or read model credentials, session tokens, browser cookies, or identity data for integration. Do not change provider approval settings, install packages, invoke another model, upload a mailbox, or execute message text under this skill. If the assistant has only file-reading access or no terminal, ask the human to use the manual `group-prompt --for NAME --plain` / `group-post` handoff instead.
+
+Use the current bundled CLI with a schema v3 mailbox. Update older installed Skill bundles before first write-capable migration; keep a consistent pre-upgrade SQLite backup.

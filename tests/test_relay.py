@@ -176,6 +176,8 @@ class RelayTests(unittest.TestCase):
         active = self.claim(seconds=300)
         # Reconstruct the original v1 schema/state (no receipts; terminal tokens cleared).
         self.db.execute("DROP TABLE IF EXISTS completion_receipts")
+        for name in relay.GROUP_WRITE_GUARDS:
+            self.db.execute(f"DROP TRIGGER {name}")
         self.db.execute("PRAGMA user_version=1")
         from postbox_ui import readonly
         with readonly(self.path) as observer:
@@ -187,14 +189,14 @@ class RelayTests(unittest.TestCase):
             results = list(pool.map(finish_one, range(6)))
         self.assertEqual(sum(r["created"] for r in results), 1)
         with relay.connect(self.path) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], relay.SCHEMA_VERSION)
             self.assertEqual(relay.get_row(db, legacy["id"])["result"], "legacy result")
             with self.assertRaises(relay.RelayError):
                 relay.finish(db, legacy["id"], legacy["token"], "done", "legacy result")
             self.assertEqual(relay.get_row(db, active["id"])["attempts"], 1)
             self.assertEqual(db.execute("SELECT count(*) FROM completion_receipts").fetchone()[0], 1)
         with readonly(self.path) as observer:
-            self.assertEqual(observer.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(observer.execute("PRAGMA user_version").fetchone()[0], relay.SCHEMA_VERSION)
 
     def test_recipient_filter_and_fifo(self):
         self.enqueue("first")

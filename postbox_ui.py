@@ -150,7 +150,7 @@ def readonly(path):
     try:
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA trusted_schema=OFF")
-        if (db.execute("PRAGMA user_version").fetchone()[0] not in (1, relay.SCHEMA_VERSION)
+        if (db.execute("PRAGMA user_version").fetchone()[0] not in (1, 2, relay.SCHEMA_VERSION)
                 or db.execute("PRAGMA application_id").fetchone()[0] != 1095912537):
             raise relay.RelayError("not an initialized Agent Postbox mailbox")
         if db.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
@@ -179,7 +179,7 @@ def seed_demo(path):
         receipt = {"workflow_version": 1, "fingerprint": hashlib.sha256(b"postbox-synthetic-demo").hexdigest(),
                    "allowed_recipients": ["solver", "critic", "runner"], "max_tasks": 3, "proposal": proposal, "task_ids": ids}
         canonical = lambda value: json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        relay.group_post(db, group, "workflow-plan-v1", "human", canonical(receipt))
+        relay._controller_post(db, group, "workflow-plan-v1", "human", canonical(receipt))
         for task, task_id in zip(tasks, ids):
             envelope = {"version": 1, "group": group, "task_key": task["key"], "authority": "proposal_only_untrusted_data",
                         "description": task["description"], "acceptance": task["acceptance"]}
@@ -193,7 +193,7 @@ def seed_demo(path):
             relay.finish(db, task["id"], task["token"], status, result)
             status_body = {"version": 1, "event": "TASK_DONE" if status == "done" else "TASK_FAILED",
                            "task_id": prefix + key, "recipient": recipient, "status": status, "public_summary": summary}
-            relay.group_post(db, group, f"wf-status.{key}.{status}", "human", canonical(status_body))
+            relay._controller_post(db, group, f"wf-status.{key}.{status}", "human", canonical(status_body))
         relay.group_post(db, group, "r2.solver", "solver", "收到 bug 反馈。先保持群聊开放，我建议定位断言再做针对性复测。")
         relay.group_create(db, "release-check", "发布条件检查", "human",
                            {"reviewer": "critic"}, "讨论本地发布的验收条件。")
@@ -454,8 +454,8 @@ def group_roles(g, lang):
 
 
 def local_question_view(db, group):
-    if not db.execute("SELECT 1 FROM group_events WHERE group_id=? AND event_id=?",
-                      (group["id"], local.PLAN_ID)).fetchone():
+    if not db.execute("SELECT 1 FROM group_events WHERE group_id=? AND event_id=? AND author=? AND kind='message'",
+                      (group["id"], local.PLAN_ID, group["moderator"])).fetchone():
         return None
     try:
         rows = local.snapshot(db, group["id"])
@@ -749,8 +749,8 @@ def render_page(server, query):
             snapshot["stats"] = {r["kind"]: r["count"] for r in db.execute(
                 "SELECT kind, COUNT(*) AS count FROM group_events WHERE group_id=? GROUP BY kind", (first,))}
             snapshot["workflow_managed"] = db.execute(
-                "SELECT 1 FROM group_events WHERE group_id=? AND event_id='workflow-plan-v1'", (first,)).fetchone() is not None
-            snapshot["handoff_managed"] = db.execute("SELECT 1 FROM group_events WHERE group_id=? AND event_id=?",(first,handoff.PLAN)).fetchone() is not None
+                "SELECT 1 FROM group_events e JOIN groups g ON g.id=e.group_id WHERE e.group_id=? AND e.author=g.moderator AND e.kind='message' AND e.event_id='workflow-plan-v1'", (first,)).fetchone() is not None
+            snapshot["handoff_managed"] = db.execute("SELECT 1 FROM group_events e JOIN groups g ON g.id=e.group_id WHERE e.group_id=? AND e.author=g.moderator AND e.kind='message' AND e.event_id=?",(first,handoff.PLAN)).fetchone() is not None
             if snapshot["handoff_managed"]:
                 try:
                     snapshot["handoff_state"]=handoff.selection_view(db,first)
@@ -864,20 +864,18 @@ POST_FIELDS = {
 
 
 def reserved_group_event(event_id):
-    return (event_id.startswith(("workflow-", "wf-status.", "wf-react.", "local-attempt.", "local-turn.",
-                                 "local-error.", "local-question.", "local-reply.", "handoff-"))
-            or event_id == local.PLAN_ID)
+    return relay.reserved_group_event(event_id)
 
 
 def require_manual_ui_group(db, group_id):
-    if db.execute("SELECT 1 FROM group_events WHERE group_id=? AND event_id IN (?,?)",
+    if db.execute("SELECT 1 FROM group_events e JOIN groups g ON g.id=e.group_id WHERE e.group_id=? AND e.author=g.moderator AND e.kind='message' AND e.event_id IN (?,?)",
                   (group_id, local.PLAN_ID, handoff.PLAN)).fetchone():
         raise RequestError(409, "Local-controller group: use the reviewed human-reply form or controller.")
     # An ordinary Web post must not race a controller claiming the group.
     # The trigger runs inside group_post's own transaction; it is connection-only.
     db.execute("""CREATE TEMP TRIGGER prevent_local_managed_post BEFORE INSERT ON main.group_events
         WHEN EXISTS(
-            SELECT 1 FROM main.group_events WHERE group_id=NEW.group_id AND event_id IN ('local-plan-v1','handoff-plan-v1')
+            SELECT 1 FROM main.group_events e JOIN main.groups g ON g.id=e.group_id WHERE e.group_id=NEW.group_id AND e.author=g.moderator AND e.kind='message' AND e.event_id IN ('local-plan-v1','handoff-plan-v1')
         ) BEGIN SELECT RAISE(ABORT, 'local-controller managed post denied'); END""")
 
 
