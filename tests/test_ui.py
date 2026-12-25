@@ -688,25 +688,21 @@ class UITests(unittest.TestCase):
         tasks = [{"key": "done", "recipient": "solver", "description": "Synthetic private instructions", "acceptance": "Acceptance only mailbox"},
                  {"key": "fail", "recipient": "critic", "description": "Synthetic test", "acceptance": "Report result"}]
         ids = [prefix + x["key"] for x in tasks]
-        receipt = {"workflow_version": 1, "fingerprint": "a" * 64, "allowed_recipients": ["solver", "critic"], "max_tasks": 2,
-                   "proposal": {"version": 1, "conclusion": "Synthetic reviewed plan", "tasks": tasks},
-                   "task_ids": ids, "source": {"mode": "human_reviewed_manual_bridge", "transcript_sha256": "b"*64, "proposal_sha256": "c"*64}}
+        import workflow
+        proposal = {"version": 1, "conclusion": "Synthetic reviewed plan", "tasks": tasks}
         with relay.connect(self.path) as db:
             relay.group_create(db, group, "Manual plan", "human", {"solver": "planner", "critic": "reviewer"}, "Synthetic kickoff")
-            for task in tasks:
-                body = {"version": 1, "group": group, "task_key": task["key"], "authority": "proposal_only_untrusted_data",
-                        "description": task["description"], "acceptance": task["acceptance"]}
-                relay.send(db, relay.make_envelope(prefix + task["key"], "human", task["recipient"], json.dumps(body)))
-            relay.group_post(db, group, "workflow-plan-v1", "human", json.dumps(receipt))
-            statuses = []
+            relay.group_post(db, group, "solver-reviewed", "solver", "Synthetic reviewed solver contribution")
+            relay.group_post(db, group, "critic-reviewed", "critic", "Synthetic reviewed critic contribution")
+            raw = json.dumps(proposal).encode("utf8")
+            reviewed = workflow.import_plan(db, group, raw, ["solver","critic"])
+            workflow.import_plan(db, group, raw, ["solver","critic"], confirm=True, review_hash=reviewed["review_hash"])
             for task, status in zip(tasks, ("done", "failed")):
                 row = relay.claim(db, task["recipient"], "synthetic-worker")
-                relay.finish(db, row["id"], row["token"], status, "Synthetic result")
-                statuses.append({"id": row["id"], "recipient": task["recipient"], "status": status,
-                                 "event": "TASK_DONE" if status == "done" else "TASK_FAILED"})
-            final = {"workflow_version": 1, "conclusion": "保留一个未解决问题", "terminal_statuses": statuses,
-                     "unresolved": [ids[1]]}
-            relay.group_post(db, group, "workflow-final-v1", "human", json.dumps(final, ensure_ascii=False), conclude=True)
+                relay.finish(db, row["id"], row["token"], status, json.dumps({"version":1,"share_in_group":True,"public_summary":"Synthetic result"}))
+            workflow.sync_status(db, group)
+            finished=workflow.finalize(db,group,"保留一个未解决问题")
+            self.assertEqual(finished["unresolved"],[ids[1]])
         page = self.request("/?group=manual-plan&lang=zh")[1]
         self.assertIn("人工审核桥接", page)
         self.assertIn("主持人结论 · 未解决 1 项", page)

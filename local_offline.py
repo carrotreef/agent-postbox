@@ -72,14 +72,26 @@ def append_checked(db, group_id, prior, event_id, author, kind, body):
     relay.check_text(body, "local group event")
     with relay.write(db):
         group = relay.get_group(db, group_id)
-        if group["closed"] or snapshot(db, group_id) != prior or author not in group["members"]:
+        rows = snapshot(db, group_id)
+        if kind == "conclusion":
+            if event_id != "local-turn.final" or author != MODERATOR:
+                raise relay.RelayError("invalid local conclusion route")
+            enabled = read_plan(group, rows)
+            if group["closed"] and rows[:-1] == prior:
+                marker(rows[-1],event_id,author,kind,body)
+                completed = rows
+            elif not group["closed"] and rows == prior:
+                completed = rows + [{"event_id":event_id,"author":author,"kind":kind,"body":body}]
+            else:
+                raise relay.RelayError("local transcript changed; review manually")
+            if next_turn(completed,human_questions=enabled) is not None:
+                raise relay.RelayError("local discussion has unfinished turns")
+            relay._conclude_locked(db,group_id,event_id,author,body,managed_plan=PLAN_ID)
+            return snapshot(db,group_id)
+        if group["closed"] or rows != prior or author not in group["members"]:
             raise relay.RelayError("local transcript changed; review manually")
-        if kind == "conclusion" and author != group["moderator"]:
-            raise relay.RelayError("only the moderator may conclude")
         db.execute("""INSERT INTO group_events(group_id,event_id,author,kind,body,created_at)
                       VALUES(?,?,?,?,?,?)""", (group_id, event_id, author, kind, body, time.time()))
-        if kind == "conclusion":
-            db.execute("UPDATE groups SET closed=1 WHERE id=?", (group_id,))
         return snapshot(db, group_id)
 
 
