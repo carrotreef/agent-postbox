@@ -101,3 +101,85 @@ class BridgeTest(unittest.TestCase):
         asyncio.run(run(True))
         with relay.connect(self.db) as conn:
             self.assertEqual(relay.group_view(conn, "review")["events"][-1]["body"], "MCP reviewer reply")
+
+    @unittest.skipUnless(importlib.util.find_spec("mcp"), "Install the optional MCP extra")
+    def test_stdio_reconnect_replays_exactly_once_unicode_mailbox(self):
+        from datetime import timedelta
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        directory = Path(self.temp.name) / "中文 工作区"
+        directory.mkdir()
+        db = directory / "共享 信箱.sqlite3"
+        kickoff = "请核对合成任务。"
+        body = "复核完成：保留中文、标点与换行。\n第二行。"
+        with relay.connect(db, initialize=True) as conn:
+            relay.group_create(conn, "review", "中文测试", "human",
+                               {"solver": "planner", "critic": "tester"}, kickoff)
+            relay.group_create(conn, "private", "Other", "human", {"critic": "tester"}, "Hidden group.")
+
+        def parameters(role):
+            return StdioServerParameters(command=sys.executable,
+                args=[str(ROOT / "postbox_mcp.py"), "--db", str(db), "--group", "review",
+                      "--participant", role, "--write"], cwd=str(directory))
+
+        def payload(result):
+            self.assertFalse(result.isError)
+            if result.structuredContent is not None:
+                return result.structuredContent
+            self.assertEqual(len(result.content), 1)
+            return json.loads(result.content[0].text)
+
+        async def exercise():
+            first = None
+            # Independent stdio lifetimes: the second client must not rely on server memory.
+            for replay in (False, True):
+                async with stdio_client(parameters("critic")) as (r, w):
+                    async with ClientSession(r, w, read_timeout_seconds=timedelta(seconds=10)) as session:
+                        await session.initialize()
+                        self.assertEqual({t.name for t in (await session.list_tools()).tools},
+                                         {"read_group", "post_message"})
+                        read = await session.call_tool("read_group", {})
+                        self.assertFalse(read.isError)
+                        context = payload(read)["context"]
+                        self.assertEqual(context["participant"], "critic")
+                        self.assertEqual(context["events"][0]["body"], kickoff)
+                        self.assertNotIn("Hidden group", json.dumps(context))
+                        result = await session.call_tool("post_message", {"turn_id": "reconnect-001", "message": body})
+                        self.assertFalse(result.isError)
+                        data = payload(result)
+                        self.assertEqual(data["created"], not replay)
+                        if replay:
+                            self.assertEqual({k:v for k,v in data.items() if k != "created"},
+                                             {k:v for k,v in first.items() if k != "created"})
+                            conflict = await session.call_tool("post_message", {
+                                "turn_id": "reconnect-001", "message": body + "不同回复"})
+                            self.assertTrue(conflict.isError)
+                        else:
+                            first = data
+            async with stdio_client(parameters("solver")) as (r, w):
+                async with ClientSession(r, w, read_timeout_seconds=timedelta(seconds=10)) as session:
+                    await session.initialize()
+                    read = await session.call_tool("read_group", {})
+                    self.assertFalse(read.isError)
+                    context = payload(read)["context"]
+                    self.assertEqual(context["participant"], "solver")
+                    self.assertEqual(context["events"][-1]["body"], body)
+                    self.assertEqual(context["events"][-1]["author"], "critic")
+            with relay.connect(db) as conn:
+                events = relay.group_view(conn, "review")["events"]
+                self.assertEqual(len(events), 2)
+                self.assertEqual(events[-1]["event_id"], first["event_id"])
+                self.assertEqual(events[-1]["body"], body)
+                relay.group_post(conn, "review", "close", "human", "合成测试结束。", conclude=True)
+                closed = relay.group_view(conn, "review")
+            async with stdio_client(parameters("critic")) as (r, w):
+                async with ClientSession(r, w, read_timeout_seconds=timedelta(seconds=10)) as session:
+                    await session.initialize()
+                    self.assertTrue((await session.call_tool("read_group", {})).isError)
+                    self.assertTrue((await session.call_tool("post_message", {
+                        "turn_id": "fresh-after-close", "message": body})).isError)
+            with relay.connect(db) as conn:
+                self.assertEqual(relay.group_view(conn, "review"), closed)
+
+        asyncio.run(exercise())
