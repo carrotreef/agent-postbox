@@ -24,6 +24,7 @@ agent-postbox-workflow = "workflow:main"
 agent-postbox-local = "local_offline:main"
 agent-postbox-handoff = "handoff:main"
 agent-postbox-provider-probe = "official_cli:main"
+agent-postbox-evidence = "evidence_gate:main"
 
 [tool.setuptools]
-py-modules = ["agent_relay", "roundtable", "postbox_ui", "workflow", "postbox_mcp", "local_offline", "handoff", "official_cli"]
+py-modules = ["agent_relay", "roundtable", "postbox_ui", "workflow", "postbox_mcp", "local_offline", "handoff", "official_cli", "evidence_gate"]
