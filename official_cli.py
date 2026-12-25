@@ -189,7 +189,9 @@ def rpc_exchange(executable, digest, workspace):
         deadline=time.monotonic()+TIMEOUT
         def send(msg):
             proc.stdin.write((json.dumps(msg,separators=(",",":"))+"\n").encode("utf8"));proc.stdin.flush()
+        startup_remote_disabled = False
         def receive(id):
+            nonlocal startup_remote_disabled
             while time.monotonic()<deadline:
                 if os.fstat(stderr.fileno()).st_size:
                     raise relay.RelayError("Codex app-server diagnostic observed")
@@ -202,6 +204,21 @@ def rpc_exchange(executable, digest, workspace):
                 value=parse_json(raw)
                 # Notifications cannot authorize any action. Unexpected
                 # messages including approval or login requests stop the probe.
+                # v0.180.0 queues this snapshot after initialize. Accept
+                # only one disabled, unenrolled snapshot before the first
+                # account response. Identity fields are type-checked, never
+                # retained in evidence or used to send a remote-control RPC.
+                if (isinstance(value,dict) and set(value)=={"method","params"}
+                        and value["method"]=="remoteControl/status/changed"):
+                    params=value["params"]
+                    if (id!=1 or startup_remote_disabled or not isinstance(params,dict)
+                            or set(params)!={"status","serverName","installationId","environmentId"}
+                            or params["status"]!="disabled" or params["environmentId"] is not None
+                            or not isinstance(params["serverName"],str)
+                            or not isinstance(params["installationId"],str)):
+                        raise relay.RelayError("Codex remote-control startup state unconfirmed")
+                    startup_remote_disabled=True
+                    continue
                 if (isinstance(value,dict) and set(value)=={"method","params"}
                         and value["method"] in {"account/updated","account/rateLimits/updated"}):
                     continue

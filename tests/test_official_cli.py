@@ -104,6 +104,40 @@ class OfficialProbeTests(unittest.TestCase):
         with self.assertRaises(relay.RelayError):
             cli.rpc_exchange(self.exe,self.config["sha256"],self.directory)
 
+    def test_remote_control_startup_disabled_snapshot_only(self):
+        # This notification is sent by the official v0.180.0 startup path.
+        # Use synthetic identity strings and never export them in evidence.
+        note={"method":"remoteControl/status/changed","params":{
+            "status":"disabled","serverName":"fixture-host","installationId":"fixture-install",
+            "environmentId":None}}
+        def fixture(notes, before="account/read"):
+            insert=chr(10)+"    if method=="+repr(before)+":"+chr(10)
+            for value in notes:
+                insert+="        print("+repr(json.dumps(value))+",flush=True)"+chr(10)
+            return RPC.replace('    if method=="initialized":',insert+'    if method=="initialized":',1)
+        (self.directory/"app-server").write_text(fixture([note]),encoding="utf8")
+        response=cli.rpc_exchange(self.exe,self.config["sha256"],self.directory)
+        result=cli.parse_codex(*response,"fixture-model")
+        self.assertTrue(result["model_listed"])
+        self.assertNotIn("fixture-host",json.dumps(result))
+        self.assertNotIn("fixture-install",json.dumps(result))
+        for status in ("connecting","connected","errored","unknown"):
+            bad=note|{"params":note["params"]|{"status":status}}
+            (self.directory/"app-server").write_text(fixture([bad]),encoding="utf8")
+            with self.assertRaises(relay.RelayError):
+                cli.rpc_exchange(self.exe,self.config["sha256"],self.directory)
+        for notes,before in (([note,note],"account/read"),([note],"initialize"),([note],"account/rateLimits/read"),
+                             ([note|{"id":7}],"account/read"),
+                             ([note|{"params":note["params"]|{"environmentId":"fixture-env"}}],"account/read"),
+                             ([note|{"params":note["params"]|{"unexpected":True}}],"account/read"),
+                             ([note|{"params":note["params"]|{"installationId":None}}],"account/read"),
+                             ([{"method":"remoteControl/enable","params":{}}],"account/read"),
+                             ([{"method":"account/login/start","params":{}}],"account/read"),
+                             ([{"method":"item/commandExecution/requestApproval","params":{},"id":7}],"account/read")):
+            (self.directory/"app-server").write_text(fixture(notes,before),encoding="utf8")
+            with self.assertRaises(relay.RelayError):
+                cli.rpc_exchange(self.exe,self.config["sha256"],self.directory)
+
     def test_invalid_status_and_malformed_quota(self):
         for raw in (b'{"status":"SUCCESS","status":"ERROR"}',b'{"status":"ERROR"}',
                     json.dumps(USAGE|{"response":"Gemini Models\tWeekly Limit Remaining\t101%\t"}).encode(),
