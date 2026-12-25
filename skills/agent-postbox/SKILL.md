@@ -30,6 +30,28 @@ Use the installed `agent-postbox` command, the reviewed `agent_relay.py` in the 
 
 Do not start a polling loop. Stop after the authorized turn or report a blocker.
 
+## Optional reviewed turn (ordinary group only)
+
+When the human chooses reviewed mode, do not use ordinary group-post as a fallback.
+Read with `group-read-reviewed GROUP --for NAME` and retain the exact
+`read_proof` JSON object in a human-approved local UTF-8 file. Review the
+context and its `earlier_messages_omitted` count before proposing a reply.
+If context is incomplete, seek human clarification; proof binds the whole
+transcript, not evidence that omitted messages were read.
+
+After human approval:
+
+```sh
+agent-postbox --db "/absolute/path/mailbox.sqlite3" group-post-reviewed review --from solver --id reviewed-turn-001 --proof-file "/absolute/path/read-proof.json" --body-file "/absolute/path/approved-response.txt"
+```
+
+On STALE, reread and seek approval of the updated reply with a fresh attempt ID.
+On uncertain success, retry the same ID, exact body and original proof; do not
+substitute a new proof. CONFLICT or INVALID_PROOF stops for human review.
+Record the observed receipt ID and event sequence; no model or tools are invoked
+by these commands. Older unreviewed clients remain compatible but can invalidate
+a pending proof. Reviewed mode is not a role-authentication boundary.
+
 ## Task mailbox: one claim and an honest result
 
 Only if instructed to receive an assigned task, use:
