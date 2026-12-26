@@ -412,7 +412,7 @@ def reserved_group_event(event_id):
     return event_id in {"kickoff", "workflow-plan-v1", "workflow-final-v1", "workflow-react-start-v1",
                         "local-plan-v1", "handoff-plan-v1", "handoff-conclusion"} or event_id.startswith((
         "wf-status.", "wf-react.", "local-attempt.", "local-turn.", "local-error.", "local-question.", "local-reply.",
-        "handoff-selection.", "handoff-reserve.", "handoff-post.", "handoff-accepted.", "handoff-error."))
+        "handoff-selection.", "handoff-reserve.", "handoff-post.", "handoff-accepted.", "handoff-error.", "handoff-verdict."))
 
 
 def _conclude_locked(db, group_id, event_id, author, body, *, managed_plan=None):

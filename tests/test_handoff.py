@@ -69,7 +69,7 @@ class HandoffTests(unittest.TestCase):
         import shutil
         adapter=Path(self.temp.name)/"adapters"; adapter.mkdir()
         source=adapter/"source"; source.mkdir()
-        for file in ("postbox_mcp.py","handoff.py","agent_relay.py","postbox_ui.py","local_offline.py","roundtable.py"):
+        for file in ("postbox_mcp.py","handoff.py","agent_relay.py","postbox_ui.py","local_offline.py","roundtable.py","evidence_gate.py"):
             shutil.copy(ROOT/file,source/file)
         for provider in self.config["catalog"]:
             p=adapter/(provider+".py"); p.write_text(FIXTURE,encoding="utf8")

@@ -524,6 +524,13 @@ def render_handoff_controls(group, state, token, writable, lang, live):
     section = '<section class="chat-controls"><h2>' + t(lang,"选择各角色模型","Choose models for each role") + '</h2>'
     if state is None:
         return section + '<p>' + t(lang,"群计划异常，请检查记录。","Invalid handoff plan; inspect the transcript.") + '</p></section>'
+    if "semantic_status" in state:
+        labels={"pending":t(lang,"待验证","Pending"),
+                "blocked":t(lang,"未通过或未确认","Blocked or unconfirmed"),
+                "verified":t(lang,"已独立验证","Independently verified")}
+        section += '<p>'+t(lang,"通信完成：","Transport complete: ")+(
+            t(lang,"是","yes") if state["transport_complete"] else t(lang,"否","no"))+'</p>'
+        section += '<p>'+t(lang,"合成规则验收：","Synthetic-rule acceptance: ")+esc(labels[state["semantic_status"]])+'</p>'
     edit=state["editable"] and writable and not live
     if edit:
         section += form_start("handoff-select",token,group["id"],lang=lang,view="chat") + hidden("proof",state["proof"])

@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 import agent_relay as relay
+import evidence_gate as evidence
 import local_offline as local
 import roundtable as rt
 
@@ -21,11 +22,14 @@ ROLES = {"solver": "planner", "critic": "reviewer", "synthesizer": "synthesizer"
 PROVIDERS = {"dsh":"DeepSeek Harness","antigravity":"Antigravity","codex":"Codex CLI"}
 MAX_SELECTIONS = 8
 HEX = re.compile(r"[0-9a-f]{64}\Z")
+SEMANTIC = {"acceptance_ref": evidence.ACCEPTANCE, "verifier_version": "synthetic-quantity-v1"}
+VERDICT = "handoff-verdict.semantic"
 TURN = re.compile(r"handoff-turn\.(solver|critic|synthesizer)\.([0-9a-f]{32})\Z")
 
 
 def validate_config(config):
-    if not isinstance(config, dict) or set(config) != {"version", "timeout_seconds", "catalog", "roles", "adapter_sha256"}:
+    required = {"version", "timeout_seconds", "catalog", "roles", "adapter_sha256"}
+    if not isinstance(config, dict) or set(config) not in (required, required | {"semantic_acceptance"}):
         raise relay.RelayError("invalid handoff configuration")
     if type(config["version"]) is not int or config["version"] != 1:
         raise relay.RelayError("unsupported handoff version")
@@ -44,6 +48,8 @@ def validate_config(config):
     if not isinstance(hashes, dict) or set(hashes) != set(catalog) or any(not isinstance(v,str) or not HEX.fullmatch(v) for v in hashes.values()):
         raise relay.RelayError("one trusted adapter fingerprint required per approved provider")
     check_choices(config, config["roles"])
+    if "semantic_acceptance" in config and config["semantic_acceptance"] != SEMANTIC:
+        raise relay.RelayError("unsupported semantic acceptance contract")
     return config
 
 
@@ -70,6 +76,8 @@ def plan(db, group_id):
         config = validate_config(json.loads(rows[1]["body"], object_pairs_hook=relay.unique_pairs))
         if local.canonical(config) != rows[1]["body"]:
             raise ValueError
+        if "semantic_acceptance" in config and rows[0]["body"] != evidence.KICKOFF:
+            raise ValueError
         choices = config["roles"]
         n = 2
         while n < len(rows) and rows[n]["event_id"].startswith("handoff-selection."):
@@ -85,6 +93,8 @@ def plan(db, group_id):
 
 def prepare(db, group_id, topic, body, config):
     config = validate_config(config)
+    if "semantic_acceptance" in config and body != evidence.KICKOFF:
+        raise relay.RelayError("semantic acceptance is limited to the fixed synthetic task")
     if len(body.encode("utf8")) > 4096:
         raise relay.RelayError("handoff kickoff exceeds byte limit")
     if not relay.group_create(db,group_id,topic,MODERATOR,ROLES,body)["created"]:
@@ -95,10 +105,35 @@ def prepare(db, group_id, topic, body, config):
 
 def selection_view(db, group_id):
     group, rows, config, choices, n = plan(db,group_id)
-    return {"choices": choices, "catalog": {provider:[{"id":m,"label":PROVIDERS[provider]+" / "+label} for m,label in models.items()]
+    state = {"choices": choices, "catalog": {provider:[{"id":m,"label":PROVIDERS[provider]+" / "+label} for m,label in models.items()]
              for provider,models in config["catalog"].items()},
             "editable": not group["closed"] and len(rows)==n and n-2<MAX_SELECTIONS,
             "proof": hashlib.sha256(local.canonical(rows).encode()).hexdigest()}
+    if "semantic_acceptance" in config:
+        # Do not trust a stored verdict alone; re-evaluate the exact prefix.
+        state["semantic_status"] = "pending" if len(rows) < n+3*len(ROLES) and not any(
+            r["event_id"].startswith("handoff-error.") for r in rows) else "blocked"
+        end = len(rows)-1 if group["closed"] else len(rows)
+        if end == n+3*len(ROLES)+1 and rows[end-1]["event_id"] == VERDICT:
+            try:
+                prefix=rows[:end-1]
+                validate_transport_prefix(prefix,config,choices,n,prefix[-2]["body"])
+                actual=semantic_receipt(group_id,prefix,prefix[-2]["body"])
+                local.marker(rows[end-1],VERDICT,MODERATOR,"message",local.canonical(actual))
+                if actual["passed"] and group["closed"]:
+                    local.marker(rows[-1],"handoff-conclusion",MODERATOR,"conclusion",prefix[-2]["body"])
+                    state["semantic_status"]="verified"
+            except Exception:
+                pass
+        state["transport_complete"] = False
+        prefix=rows[:n+3*len(ROLES)]
+        if len(prefix)==n+3*len(ROLES):
+            try:
+                validate_transport_prefix(prefix,config,choices,n,prefix[-2]["body"])
+                state["transport_complete"]=True
+            except relay.RelayError:
+                pass
+    return state
 
 
 def select(db, group_id, choices, proof):
@@ -176,40 +211,87 @@ def adapter_turn(directory, config, choice, request):
         raise relay.RelayError("provider status changed")
 
 
-def finalize(db, group_id, expected, contribution):
+def semantic_receipt(group_id, prefix, contribution):
+    """Independent fixed predicate, exact bytes and unique run/transcript identity."""
+    raw = contribution.encode("utf8")
+    outcome = evidence.verify_bytes(raw)
+    if (not isinstance(outcome, dict) or set(outcome) != {"passed", "checks"}
+            or type(outcome["passed"]) is not bool or not isinstance(outcome["checks"], dict)
+            or set(outcome["checks"]) != {"fields", "quantity_is_11", "expected_matches_rule"}
+            or any(type(v) is not bool for v in outcome["checks"].values())
+            or outcome["passed"] != all(outcome["checks"].values())):
+        raise relay.RelayError("semantic verifier result unconfirmed")
+    return {**SEMANTIC, "group": group_id,
+            "run_sha256": hashlib.sha256(local.canonical(prefix).encode("utf8")).hexdigest(),
+            "artifact_sha256": hashlib.sha256(raw).hexdigest(), **outcome}
+
+
+def validate_transport_prefix(prefix, config, choices, n, contribution):
+    if len(prefix)!=n+3*len(ROLES):
+        raise relay.RelayError("handoff transcript changed or unfinished")
+    for i,role in enumerate(ROLES):
+        reserve,post,accepted=prefix[n+i*3:n+i*3+3]
+        try:
+            data=json.loads(reserve["body"],object_pairs_hook=relay.unique_pairs)
+            turn_id=data["turn_id"]
+            match=TURN.fullmatch(turn_id)
+            if (not match or match.group(1)!=role or data!={"role":role,"turn_id":turn_id,**choices[role]}
+                    or reserve["body"]!=local.canonical(data)):
+                raise ValueError
+        except (ValueError,TypeError,KeyError):
+            raise relay.RelayError("invalid ordered handoff reservation") from None
+        reservation(reserve,role,turn_id)
+        local.marker(post,turn_id.replace("handoff-turn.","handoff-post.",1),role,"message")
+        relay.check_text(post["body"],"handoff contribution")
+        if len(post["body"].encode("utf8"))>4096:
+            raise relay.RelayError("handoff contribution exceeds byte limit")
+        local.marker(accepted,f"handoff-accepted.{role}",MODERATOR,"message",
+                     f"{role}: verified one scoped contribution.")
+    if contribution!=post["body"]:
+        raise relay.RelayError("handoff conclusion differs from verified synthesizer contribution")
+
+
+def finalize(db, group_id, expected, contribution, *, verdict=None):
     """Verify the exact ordered three-role prefix and close atomically."""
     relay.check_text(contribution,"handoff conclusion")
     with relay.write(db):
         group,rows,config,choices,n=plan(db,group_id)
+        semantic = "semantic_acceptance" in config
         if group["closed"]:
             local.marker(rows[-1],"handoff-conclusion",MODERATOR,"conclusion",contribution)
             prefix=rows[:-1]
         else:
             prefix=rows
+        stored = None
+        if semantic and prefix and prefix[-1]["event_id"] == VERDICT:
+            stored = prefix[-1]
+            prefix = prefix[:-1]
         if prefix!=expected or len(prefix)!=n+3*len(ROLES):
             raise relay.RelayError("handoff transcript changed or unfinished")
-        for i,role in enumerate(ROLES):
-            reserve,post,accepted=prefix[n+i*3:n+i*3+3]
-            try:
-                data=json.loads(reserve["body"],object_pairs_hook=relay.unique_pairs)
-                turn_id=data["turn_id"]
-                match=TURN.fullmatch(turn_id)
-                if (not match or match.group(1)!=role or data!={"role":role,"turn_id":turn_id,**choices[role]}
-                        or reserve["body"]!=local.canonical(data)):
-                    raise ValueError
-            except (ValueError,TypeError,KeyError):
-                raise relay.RelayError("invalid ordered handoff reservation") from None
-            reservation(reserve,role,turn_id)
-            local.marker(post,turn_id.replace("handoff-turn.","handoff-post.",1),role,"message")
-            relay.check_text(post["body"],"handoff contribution")
-            if len(post["body"].encode("utf8"))>4096:
-                raise relay.RelayError("handoff contribution exceeds byte limit")
-            local.marker(accepted,f"handoff-accepted.{role}",MODERATOR,"message",
-                         f"{role}: verified one scoped contribution.")
-        if contribution!=post["body"]:
-            raise relay.RelayError("handoff conclusion differs from verified synthesizer contribution")
+        validate_transport_prefix(prefix, config, choices, n, contribution)
+        if semantic:
+            actual = semantic_receipt(group_id, prefix, contribution)
+            if verdict is None or local.canonical(verdict) != local.canonical(actual):
+                raise relay.RelayError("semantic verdict missing or mismatched")
+            body = local.canonical(actual)
+            if stored is not None:
+                local.marker(stored, VERDICT, MODERATOR, "message", body)
+            elif group["closed"]:
+                raise relay.RelayError("closed semantic handoff lacks verdict")
+            else:
+                relay._message_locked(db, group_id, VERDICT, MODERATOR, body)
+            if not actual["passed"]:
+                if group["closed"]:
+                    raise relay.RelayError("closed semantic handoff has rejected verdict")
+                return {"group": group_id, "closed": False, "created": stored is None,
+                        "transport_complete": True, "semantic_status": "blocked"}
+        elif verdict is not None:
+            raise relay.RelayError("semantic acceptance not enabled")
         result=relay._conclude_locked(db,group_id,"handoff-conclusion",MODERATOR,contribution,managed_plan=PLAN)
-        return {"group":group_id,"closed":True,"created":result["created"]}
+        output = {"group":group_id,"closed":True,"created":result["created"]}
+        if semantic:
+            output.update(transport_complete=True, semantic_status="verified")
+        return output
 
 
 def run(path, group_id, directory, *, runner=adapter_turn):
@@ -267,6 +349,22 @@ def run(path, group_id, directory, *, runner=adapter_turn):
                 local.append_checked(db,group_id,current,f"handoff-error.{role}",MODERATOR,"message",
                                      f"@user {role}: {reason}; inspect the transcript before proceeding. No automatic retry.")
                 raise relay.RelayError("handoff paused; inspect the group") from None
+        if "semantic_acceptance" in config:
+            try:
+                verdict = semantic_receipt(group_id, rows, contribution)
+                result = finalize(db, group_id, rows, contribution, verdict=verdict)
+                if result["semantic_status"] == "blocked":
+                    raise relay.RelayError("semantic acceptance rejected")
+            except Exception:
+                current = local.snapshot(db,group_id)
+                # Preserve a bound negative verdict; a missing/unconfirmed verdict
+                # receives a fixed error, only if the transport prefix is unchanged.
+                if current == rows:
+                    local.append_checked(db, group_id, rows, "handoff-error.semantic", MODERATOR, "message",
+                                         "@user semantic acceptance unconfirmed; inspect the transcript. No automatic retry.")
+                raise relay.RelayError("semantic acceptance blocked; inspect the group") from None
+            return {"group":group_id,"closed":True,"verified_contributions":3,
+                    "transport_complete":True,"semantic_status":"verified"}
         finalize(db,group_id,rows,contribution)
         return {"group":group_id,"closed":True,"verified_contributions":3}
 

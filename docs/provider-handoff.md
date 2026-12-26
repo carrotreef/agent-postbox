@@ -38,3 +38,33 @@ Supported adapter IDs identify the official local CLI families DeepSeek Harness,
 ## Tests
 
 The offline regression tests use synthetic adapter subprocesses, actual SQLite writes, actual local MCP stdio sessions and loopback Web forms. They verify sequencing, exactly-one-event acceptance, scope, stale requests, failure pauses, and no execution on model selection. They do not prove unattended live provider operation or online quota availability.
+
+## Optional synthetic independent acceptance
+
+The default handoff remains transport-only: three verified contributions do
+not prove that the answer is correct. To exercise a separate, deterministic
+acceptance gate for the fixed quantity test in [evidence-gate](evidence-gate.md),
+add the following optional field to the private handoff configuration:
+
+    "semantic_acceptance": {
+      "acceptance_ref": "quantity-inclusive-1-10-v1",
+      "verifier_version": "synthetic-quantity-v1"
+    }
+
+Use the exact kickoff: `For integer quantity allowed from 1 through 10, inspect a JSON test for quantity 11 and its expected validity.`
+The synthesizer must post the final JSON artifact (for example,
+`{"id":"upper","quantity":11,"expected":"invalid"}`). The controller runs
+the existing independent predicate over exact UTF-8 bytes, not a model's
+self-reported verdict. It binds the result to the artifact SHA-256, group and
+exact ordered run transcript (including plan, selections and scoped turn IDs),
+acceptance reference and verifier version. Finalization repeats the check
+inside the same transaction that records the verdict and closes the group.
+
+The UI distinguishes transport complete from independently verified or blocked.
+A wrong final answer records a negative verdict and leaves the group open;
+missing, mismatched or unconfirmed verification blocks closure. An adapter
+failure remains blocked even if the unconfirmed artifact itself is correct.
+No automatic rerun or revision is introduced. Ordinary transport-only groups
+and their output schema remain unchanged. This opt-in is intentionally limited
+to the fixed synthetic task, not general factual or scientific correctness.
+The existing provider/billing authorization requirements still apply.
