@@ -1,0 +1,216 @@
+"""Explicit zero-inference Codex app-server diagnostic; never a dispatch adapter."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import queue
+import subprocess
+import tempfile
+import threading
+import time
+
+import agent_relay as relay
+import official_cli as cli
+import roundtable as rt
+
+METHODS = ("initialize", "initialized", "thread/start")
+
+
+class Blocked(Exception):
+    """Only fixed, sanitized categories may enter the report."""
+
+
+def field_type(value, name):
+    if name not in value:
+        return "missing"
+    return {type(None): "null", bool: "boolean", str: "string",
+            int: "integer", list: "array", dict: "object"}.get(type(value[name]), "other")
+
+
+class Writer:
+    """The only STDIN write boundary; exact payloads and phases, no generic RPC."""
+    def __init__(self, stream, workspace, model):
+        self.stream = stream
+        self.workspace = str(workspace)
+        self.model = model
+        self.phase = 0
+        self.attempts = 0
+        self.writes = 0
+        self.confirmed_initialize = False
+
+    @property
+    def requests(self):
+        return (
+            {"id": 0, "method": "initialize", "params": {
+                "clientInfo": {"name": "postbox-thread-probe", "version": "1"}}},
+            {"method": "initialized", "params": {}},
+            {"id": 1, "method": "thread/start", "params": {
+                "cwd": self.workspace, "model": self.model, "ephemeral": True,
+                "sandbox": "read-only", "approvalPolicy": "never"}},
+        )
+
+    def send(self, message):
+        # Validate before serialization or write. Responses cannot choose messages.
+        if (self.phase >= len(METHODS) or not isinstance(message, dict)
+                or message.get("method") != METHODS[self.phase] or message != self.requests[self.phase]
+                or (self.phase > 0 and not self.confirmed_initialize)):
+            raise Blocked("send_policy")
+        raw = (json.dumps(self.requests[self.phase], separators=(",", ":")) + "\n").encode("utf8")
+        self.attempts += 1
+        if self.stream.write(raw) != len(raw):
+            raise Blocked("partial_write")
+        self.stream.flush()
+        self.writes += 1
+        self.phase += 1
+
+
+def inspect_thread(result, workspace, model):
+    names = ("approvalPolicy", "approvalsReviewer", "cwd", "model", "modelProvider",
+             "sandbox", "serviceTier", "instructionSources", "thread")
+    types = {name: field_type(result, name) for name in names}
+    thread = result.get("thread")
+    sandbox = result.get("sandbox")
+    checks = {
+        "model_matches": result.get("model") == model,
+        "cwd_matches": result.get("cwd") == str(workspace),
+        "approval_never": result.get("approvalPolicy") == "never",
+        "read_only_no_network": isinstance(sandbox, dict) and sandbox.get("type") == "readOnly"
+            and set(sandbox) <= {"type", "networkAccess"} and sandbox.get("networkAccess", False) is False,
+        "ephemeral": isinstance(thread, dict) and thread.get("ephemeral") is True,
+        "thread_id_present": isinstance(thread, dict) and isinstance(thread.get("id"), str)
+            and bool(thread["id"]),
+        "nullable_tier_shape": types["serviceTier"] in {"missing", "null", "string"},
+        "reviewer_shape": types["approvalsReviewer"] == "string",
+        "provider_shape": types["modelProvider"] == "string",
+        "instruction_sources_shape": types["instructionSources"] in {"missing", "array"},
+    }
+    return {"field_types": types, "checks": checks}
+
+
+def start_thread_only(executable, digest, workspace, model):
+    # This diagnostic never establishes a billing or live-tool readiness claim.
+    report = {"status": "blocked", "phase": "binary", "category": "unconfirmed",
+              "write_attempts": 0, "writes": 0, "turn_start_writes": 0,
+              "provider_turns": 0}
+    proc = writer = worker = None
+    stopped = threading.Event()
+    messages = queue.Queue(maxsize=16)
+    try:
+        cli.check_binary(executable, digest)
+        report["phase"] = "startup"
+        env = {k: v for k, v in cli.child_env().items() if k.upper() != "RUST_LOG"}
+        env["RUST_LOG"] = "warn"
+        with tempfile.TemporaryFile() as stderr:
+            proc = subprocess.Popen([str(executable), "app-server"], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=stderr, cwd=str(workspace),
+                                    env=env, shell=False, start_new_session=os.name == "posix")
+            def reader():
+                total = 0
+                try:
+                    while not stopped.is_set():
+                        raw = proc.stdout.readline(cli.MAX_OUTPUT + 1)
+                        total += len(raw)
+                        item = raw if raw and total <= cli.MAX_OUTPUT else None
+                        messages.put(item, timeout=1)
+                        if item is None:
+                            return
+                except (OSError, ValueError, queue.Full):
+                    return
+            worker = threading.Thread(target=reader, daemon=True)
+            worker.start()
+            writer = Writer(proc.stdin, workspace, model)
+            deadline = time.monotonic() + cli.TIMEOUT
+            remote_seen = False
+
+            def receive(expected):
+                nonlocal remote_seen
+                while time.monotonic() < deadline:
+                    if os.fstat(stderr.fileno()).st_size:
+                        raise Blocked("stderr")
+                    try:
+                        raw = messages.get(timeout=.05)
+                    except queue.Empty:
+                        if proc.poll() is not None:
+                            raise Blocked("child_exit")
+                        continue
+                    if raw is None:
+                        raise Blocked("eof_or_output_bound")
+                    try:
+                        value = cli.parse_json(raw)
+                    except relay.RelayError:
+                        raise Blocked("invalid_json") from None
+                    if not isinstance(value, dict):
+                        raise Blocked("unexpected_envelope")
+                    if expected == 1 and value.get("method") == "remoteControl/status/changed":
+                        p = value.get("params")
+                        if (remote_seen or set(value) not in ({"method", "params"}, {"method", "params", "emittedAtMs"})
+                                or ("emittedAtMs" in value and (type(value["emittedAtMs"]) is not int or value["emittedAtMs"] < 0))
+                                or not isinstance(p, dict)
+                                or set(p) != {"status", "serverName", "installationId", "environmentId"}
+                                or p["status"] != "disabled" or p["environmentId"] is not None
+                                or not isinstance(p["serverName"], str) or not isinstance(p["installationId"], str)):
+                            raise Blocked("unexpected_notification")
+                        remote_seen = True
+                        continue
+                    if type(value.get("id")) is not int or value["id"] != expected:
+                        raise Blocked("unexpected_envelope")
+                    if set(value) == {"id", "error"} and isinstance(value["error"], dict):
+                        raise Blocked("rpc_error")
+                    if set(value) != {"id", "result"} or not isinstance(value["result"], dict):
+                        raise Blocked("unexpected_envelope")
+                    return value["result"]
+                raise Blocked("timeout")
+
+            report["phase"] = "initialize"
+            writer.send(writer.requests[0])
+            receive(0)
+            writer.confirmed_initialize = True
+            writer.send(writer.requests[1])
+            report["phase"] = "thread_start"
+            writer.send(writer.requests[2])
+            result = receive(1)
+            report["phase"] = "thread_response"
+            report.update(inspect_thread(result, workspace, model))
+            if os.fstat(stderr.fileno()).st_size:
+                raise Blocked("stderr")
+            if not all(report["checks"].values()):
+                raise Blocked("field_check")
+            report["category"] = "thread_observed_no_turn"
+    except Blocked as exc:
+        report["category"] = str(exc)
+    except (OSError, ValueError, TypeError, relay.RelayError):
+        report["category"] = "local_error"
+    finally:
+        stopped.set()
+        if writer is not None:
+            report["write_attempts"], report["writes"] = writer.attempts, writer.writes
+        if proc is not None:
+            rt.stop_child(proc)
+            proc.stdin.close()
+            proc.stdout.close()
+        if worker is not None:
+            worker.join(timeout=2)
+    return report
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--model", required=True)
+    args = parser.parse_args(argv)
+    try:
+        config = cli.read_config(args.config)
+        executable, parent = cli.validate_config(config, "codex", args.model)
+        with tempfile.TemporaryDirectory(prefix="postbox-thread-only-", dir=parent) as temp:
+            result = start_thread_only(executable, config["sha256"], Path(temp), args.model)
+    except (OSError, ValueError, TypeError, relay.RelayError):
+        result = {"status": "blocked", "phase": "config", "category": "local_error",
+                  "write_attempts": 0, "writes": 0, "turn_start_writes": 0, "provider_turns": 0}
+    relay.output(result)
+    return 0 if result["category"] == "thread_observed_no_turn" else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

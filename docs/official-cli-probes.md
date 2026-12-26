@@ -43,3 +43,28 @@ Official interface references:
 - [Antigravity credit controls](https://antigravity.google/docs/cli/credits/)
 - [Antigravity MCP workspace configuration](https://antigravity.google/docs/mcp/)
 - [Codex app-server protocol](https://learn.chatgpt.com/docs/app-server)
+
+## Explicit Codex thread-only diagnostic (no inference)
+
+On a local machine with a verified official Codex executable and the private
+configuration above, optionally run:
+
+    python codex_thread_probe.py --config private-probe.json --model MODEL_ID
+
+This separately authorized diagnostic starts an ephemeral read-only thread in a
+fresh workspace with approvalPolicy=never. Its only stdin writes are initialize,
+initialized, and thread/start, in that order after a matched initialize
+response. It never sends turn/start, model prompts, approval replies, or MCP
+calls. Do not use the script as an execution adapter. Status is always blocked
+for dispatch, even when the thread is observed; exit 0 only denotes a matched
+thread response with the diagnostic field checks. Exit 2 indicates a blocker.
+
+The JSON report contains fixed phase/category names, known field names, types,
+boolean checks and counts (no raw responses, IDs, paths, account values or raw
+stderr). The nullable serviceTier shape accepts null and omission; that is not
+evidence of a no-extra-billing policy. A missing networkAccess on readOnly is
+treated as the documented false default. This is not runtime permission
+attestation. Missing, mismatched or unexpected RPC responses, stderr, or a
+timeout block the diagnostic. Do not relax the sandbox or approval policy to
+make an environmental failure pass. An operator must separately inspect the
+official client locally for any failing phase.
