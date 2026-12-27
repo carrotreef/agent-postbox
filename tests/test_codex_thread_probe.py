@@ -44,9 +44,11 @@ with Path("writes").open("w",encoding="utf8") as log:
         if mode.startswith("stderr_") and mode!="stderr_timeout":
             assert os.environ["LOG_FORMAT"]=="json" and os.environ["RUST_LOG"]=="warn"
             def logline(level="WARN", target="codex_app_server::log_dir", message="diagnostic database unavailable", event="diagnostic_database_unavailable"):
+                fields={"message":message,"error":"PRIVATE_CREDENTIAL /private/path",
+                        "account":"PRIVATE_ACCOUNT"}
+                if event is not None:fields["event.name"]=event
                 return json.dumps({"timestamp":"PRIVATE_TIMESTAMP","level":level,"target":target,
-                    "fields":{"message":message,"event.name":event,"error":"PRIVATE_CREDENTIAL /private/path",
-                    "account":"PRIVATE_ACCOUNT"},"spans":[{"id":"PRIVATE_ID"}]}).encode()+b"\n"
+                    "fields":fields,"spans":[{"id":"PRIVATE_ID"}]}).encode()+b"\n"
             known=logline()
             payload={"stderr_known":known,"stderr_crlf":known.replace(b"\n",b"\r\n"),
                      "stderr_mixed":known+logline("ERROR","PRIVATE_TARGET","PRIVATE_MESSAGE","PRIVATE_EVENT"),
@@ -56,6 +58,17 @@ with Path("writes").open("w",encoding="utf8") as log:
                      "stderr_binary":b"\xffPRIVATE\n","stderr_partial":known[:-1],
                      "stderr_long":b"P"*3000+b"\n","stderr_bound":b"PRIVATE"*10000,
                      "stderr_many":known*24,"stderr_then_response":known}.get(mode)
+            if mode=="stderr_observed_shape":
+                emit(remote);emit(routing);emit(skills)
+                # Give the receiver time to consume the notices; no thread result.
+                time.sleep(.5)
+                payload=logline("WARN","PRIVATE_TARGET","PRIVATE_MESSAGE",None)
+            if mode=="stderr_cleanup_race":
+                emit({"id":1,"result":result})
+                while not Path("release_cleanup").exists():time.sleep(.01)
+                sys.stderr.buffer.write(logline("WARN","PRIVATE_TARGET","PRIVATE_MESSAGE",None))
+                sys.stderr.buffer.flush()
+                sys.exit(0)
             if payload is not None:
                 sys.stderr.buffer.write(payload);sys.stderr.buffer.flush()
                 if mode=="stderr_then_response":emit({"id":1,"result":result})
@@ -250,7 +263,7 @@ class ThreadProbeTests(unittest.TestCase):
             ("stderr_partial",None,3), ("stderr_long","oversize",3),
             ("stderr_bound",None,3), ("stderr_many","diagnostic_database_unavailable",3),
             ("stderr_then_response","diagnostic_database_unavailable",3),
-            ("stderr_timeout",None,1),
+            ("stderr_observed_shape","unknown",3), ("stderr_timeout",None,1),
         ):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
                 work=Path(tmp)
@@ -274,11 +287,70 @@ class ThreadProbeTests(unittest.TestCase):
                 summary=result["stderr_summary"]
                 self.assertLessEqual(summary["records"],probe.STDERR_MAX_RECORDS)
                 if expected:self.assertGreater(summary["category_counts"][expected],0)
+                if mode=="stderr_observed_shape":
+                    self.assertEqual(summary["records"],1)
+                    self.assertEqual(summary["severity_counts"],{"warn":1,"error":0,"unknown":0})
+                    self.assertEqual(summary["category_counts"]["unknown"],1)
+                    self.assertFalse(summary["partial_record"])
+                    self.assertFalse(summary["truncated"])
+                    self.assertEqual(result["phase"],"thread_start")
+                    for flag in ("disabled_remote_snapshot_observed","routing_ready_notice_observed","skills_notice_observed"):
+                        self.assertTrue(result[flag])
                 if mode=="stderr_dup":self.assertEqual(summary["duplicate_known_records"],1)
                 if mode=="stderr_mixed":
                     self.assertEqual(summary["severity_counts"],{"warn":1,"error":1,"unknown":0})
                 if mode=="stderr_partial":self.assertTrue(summary["partial_record"])
                 if mode in {"stderr_long","stderr_bound","stderr_many"}:self.assertTrue(summary["truncated"])
+
+    def test_fixed_stderr_categories_and_exact_event_absence(self):
+        expected_labels = {"diagnostic_database_unavailable",
+            "legacy_permission_read_only_fallback","approval_policy_required_default",
+            "approvals_reviewer_required_default","guardian_policy_startup_failed",
+            "analytics_selectors_failed"}
+        self.assertEqual(set(probe.STDERR_FIXED_PRODUCERS.values()),expected_labels)
+        for (target,message,event), label in probe.STDERR_FIXED_PRODUCERS.items():
+            with self.subTest(label=label):
+                item={"timestamp":"PRIVATE","target":target,"level":"WARN",
+                    "fields":{"message":message,"error":"PRIVATE"}}
+                if event is not None:item["fields"]["event.name"]=event
+                def summarize(value):
+                    raw=(json.dumps(value)+"\n").encode()
+                    return probe.summarize_stderr(raw*2)
+                report=summarize(item)
+                self.assertEqual(report["category_counts"][label],2)
+                self.assertEqual(report["duplicate_known_records"],1)
+                self.assertNotIn("PRIVATE",json.dumps(report))
+                item["fields"]["event.name"]=None
+                self.assertEqual(summarize(item)["category_counts"]["unknown"],2)
+                item["fields"]["event.name"]="PRIVATE"
+                self.assertEqual(summarize(item)["category_counts"]["unknown"],2)
+                item["fields"].pop("event.name")
+                item["fields"]["message"]=message+" PRIVATE"
+                self.assertEqual(summarize(item)["category_counts"]["unknown"],2)
+
+    def test_stderr_after_response_during_cleanup_blocks(self):
+        exe=Path(sys.executable).resolve()
+        digest=hashlib.sha256(exe.read_bytes()).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            work=Path(tmp)
+            (work/"app-server").write_text(CHILD,encoding="utf8")
+            (work/"mode").write_text("stderr_cleanup_race",encoding="utf8")
+            real_stop=probe.rt.stop_child
+            def release_at_cleanup(proc):
+                (work/"release_cleanup").touch()
+                try:proc.wait(timeout=5)
+                finally:real_stop(proc)
+            with patch.object(probe.rt,"stop_child",side_effect=release_at_cleanup):
+                result=probe.start_thread_only(exe,digest,work,"synthetic-model")
+            self.assertEqual(result["phase"],"thread_response")
+            self.assertEqual(result["category"],"stderr")
+            self.assertEqual(result["status"],"blocked")
+            self.assertEqual(result["writes"],3)
+            self.assertEqual(result["turn_start_writes"],0)
+            self.assertEqual(result["provider_turns"],0)
+            self.assertEqual(result["stderr_summary"]["category_counts"]["unknown"],1)
+            self.assertNotIn("PRIVATE",json.dumps(result))
+            self.assertNotIn(str(work),json.dumps(result))
 
     def test_pinned_schema_method_catalog(self):
         notifications=probe.SERVER_NOTIFICATION_METHODS_V0180

@@ -306,7 +306,8 @@ def inspect_thread(result, workspace, model):
 
 # Pinned app-server lib.rs (rust-v0.180.0, blob
 # 96776356cae418cbd3c6cb98d1bbdadd311ec60e) L748–773 selects JSON tracing
-# with LOG_FORMAT=json; L792–805 identifies the exact producers below.
+# with LOG_FORMAT=json. Other fixed producers and source lines are documented
+# in docs/official-cli-probes.md. No dynamic message matching or raw export.
 # Classification ONLY. Any stderr bytes still block, including known records.
 STDERR_MAX_BYTES = 16 * 1024
 STDERR_MAX_RECORDS = 16
@@ -315,7 +316,24 @@ STDERR_SEVERITIES = {"WARN": "warn", "ERROR": "error"}
 STDERR_FIXED_PRODUCERS = {
     ("codex_app_server::log_dir", "diagnostic database unavailable",
      "diagnostic_database_unavailable"): "diagnostic_database_unavailable",
+    # No event.name at these pinned source sites; require its absence.
+    ("codex_core::config",
+     "derived permission profile cannot be represented as a legacy sandbox policy; falling back to read-only",
+     None): "legacy_permission_read_only_fallback",
+    ("codex_core::config",
+     "default approval policy is disallowed by requirements; falling back to required default",
+     None): "approval_policy_required_default",
+    ("codex_core::config",
+     "default approvals reviewer is disallowed by requirements; falling back to required default",
+     None): "approvals_reviewer_required_default",
+    ("codex_core::thread_manager",
+     "could not load Guardian policy for startup",
+     None): "guardian_policy_startup_failed",
+    ("codex_core::thread_manager",
+     "failed to resolve analytics resource selectors",
+     None): "analytics_selectors_failed",
 }
+STDERR_KNOWN_CATEGORIES = frozenset(STDERR_FIXED_PRODUCERS.values())
 
 
 def summarize_stderr(data, *, incomplete=False):
@@ -327,8 +345,8 @@ def summarize_stderr(data, *, incomplete=False):
     partial = bool(lines.pop())
     truncated = clipped or incomplete or len(lines) > STDERR_MAX_RECORDS
     severities = {x: 0 for x in ("warn", "error", "unknown")}
-    categories = {x: 0 for x in ("diagnostic_database_unavailable",
-                                  "unknown", "malformed", "oversize")}
+    categories = {x: 0 for x in sorted(STDERR_KNOWN_CATEGORIES |
+                                      {"unknown", "malformed", "oversize"})}
     for line in lines[:STDERR_MAX_RECORDS]:
         severity = "unknown"
         category = "malformed"
@@ -348,14 +366,16 @@ def summarize_stderr(data, *, incomplete=False):
                 fields = value["fields"]
                 category = "unknown"
                 message, event = fields.get("message"), fields.get("event.name")
-                if severity == "warn" and type(message) is str and type(event) is str:
+                if (severity == "warn" and type(message) is str and
+                        (type(event) is str or "event.name" not in fields)):
                     category = STDERR_FIXED_PRODUCERS.get(
                         (value["target"], message, event), "unknown")
         severities[severity] += 1
         categories[category] += 1
     return {"records": sum(severities.values()), "severity_counts": severities,
             "category_counts": categories,
-            "duplicate_known_records": max(0, categories["diagnostic_database_unavailable"] - 1),
+            "duplicate_known_records": sum(max(0, categories[label] - 1)
+                                           for label in STDERR_KNOWN_CATEGORIES),
             "partial_record": partial, "truncated": truncated}
 
 
@@ -481,9 +501,12 @@ def start_thread_only(executable, digest, workspace, model):
         if writer is not None:
             report["write_attempts"], report["writes"] = writer.attempts, writer.writes
         if proc is not None:
-            rt.stop_child(proc)
+            try:
+                rt.stop_child(proc)
+            except (OSError, subprocess.SubprocessError):
+                # A failed cleanup must never look like a matched-success run.
+                report["category"] = "cleanup_unconfirmed"
             proc.stdin.close()
-            proc.stdout.close()
         if stderr_worker is not None:
             stderr_worker.join(timeout=2)
             if stderr_seen.is_set() or not stderr_done.is_set():
@@ -496,6 +519,15 @@ def start_thread_only(executable, digest, workspace, model):
                 proc.stderr.close()
         if worker is not None:
             worker.join(timeout=2)
+            if worker.is_alive():
+                # Closing a pipe while its reader holds the buffered stream lock
+                # can hang. Do not declare a clean response on incomplete cleanup.
+                if report["category"] != "stderr":
+                    report["category"] = "cleanup_unconfirmed"
+            else:
+                proc.stdout.close()
+        elif proc is not None:
+            proc.stdout.close()
     return report
 
 

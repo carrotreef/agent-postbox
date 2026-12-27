@@ -134,15 +134,40 @@ incomplete capture is labeled truncated. At most 16 complete LF/CRLF JSON
 records, with a 2 KiB per-record parsing bound, are inspected. Counts describe
 the captured prefix, not an exhaustive log of a terminated process.
 
-The only named producer is the exact WARN target/message/event name for
-[diagnostic database unavailable](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server/src/lib.rs#L792-L798).
+The fixed producer table below is pinned to rust-v0.180.0. Thread/start
+loads configuration ([thread processor L1657–1663](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L1657-L1663))
+before starting the thread. All rows require WARN, exact target and exact
+static message. For a site without event.name the field must be absent (not
+null). These are candidate producers, not a finding about the observed
+unknown WARN. The default targets derive from the Rust module and crate name
+([core Cargo.toml](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/Cargo.toml)).
+
+| Category | Target | Exact message | event.name | Pinned site |
+|---|---|---|---|---|
+| diagnostic_database_unavailable | codex_app_server::log_dir | diagnostic database unavailable | diagnostic_database_unavailable | [lib.rs L792–798](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server/src/lib.rs#L792-L798) |
+| legacy_permission_read_only_fallback | codex_core::config | derived permission profile cannot be represented as a legacy sandbox policy; falling back to read-only | absent | [config/mod.rs L4212–4217](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/config/mod.rs#L4212-L4217) |
+| approval_policy_required_default | codex_core::config | default approval policy is disallowed by requirements; falling back to required default | absent | [config/mod.rs L4312–4317](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/config/mod.rs#L4312-L4317) |
+| approvals_reviewer_required_default | codex_core::config | default approvals reviewer is disallowed by requirements; falling back to required default | absent | [config/mod.rs L4805–4810](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/config/mod.rs#L4805-L4810) |
+| guardian_policy_startup_failed | codex_core::thread_manager | could not load Guardian policy for startup | absent | [thread_manager.rs L3059–3073](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/thread_manager.rs#L3059-L3073) |
+| analytics_selectors_failed | codex_core::thread_manager | failed to resolve analytics resource selectors | absent | [thread_manager.rs L3257–3267](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/thread_manager.rs#L3257-L3267) |
+
+No wildcard, substring, arbitrary event name or dynamic-message pattern is used.
 Unrecognized structured, malformed, overlong, duplicate, partial or oversized
-diagnostics remain blocked. Even the named producer remains blocked; the
-classifier is not an allowlist and does not establish the cause of the actual
-client's warning. Arbitrary targets, field values, raw text, timestamps,
+diagnostics remain blocked. Even named producers remain blocked; the
+classifier is not an allowlist. If a config/Guardian fallback is observed,
+review the official managed requirements and effective configuration locally;
+do not override requirements, switch reviewer, weaken isolation or auto-retry.
+Only another explicit zero-turn diagnostic with unchanged gates can verify a
+locally corrected configuration. Analytics warning alone is not proof of
+a thread-start root cause. Arbitrary targets, field values, raw text, timestamps,
 identifiers, paths, account/configuration details and message hashes are
-never exported. The summary may contain warn/error/unknown counts, one fixed
-producer category plus unknown/malformed/oversize counts, duplicate count and
+never exported. The summary may contain warn/error/unknown counts, six fixed
+producer categories plus unknown/malformed/oversize counts, duplicate count and
 bounds flags. A valid thread response accompanied by stderr is not success.
 The send allowlist, read-only sandbox, never-approval policy and zero-turn
 boundary are unchanged.
+
+Cleanup also rechecks stderr after a correlated response. Unconfirmed child or
+stdout-reader cleanup cannot produce a successful diagnostic; bounded reader
+joins avoid blocking on a pipe still held by a reader. Neither the cleanup
+result nor the stderr categories authorize dispatch.
