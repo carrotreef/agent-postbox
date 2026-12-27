@@ -16,6 +16,16 @@ import official_cli as cli
 import roundtable as rt
 
 METHODS = ("initialize", "initialized", "thread/start")
+# Diagnostic labels only. This catalog does NOT authorize receiving or sending
+# any of these methods. Unknown arbitrary method strings are never exported.
+DIAGNOSTIC_METHODS = frozenset({
+    "remoteControl/status/changed", "thread/started", "thread/status/changed",
+    "thread/name/updated", "thread/settings/updated", "account/updated",
+    "account/rateLimits/updated", "mcpServerStatus/updated", "error",
+    "model/rerouted", "item/commandExecution/requestApproval",
+    "item/fileChange/requestApproval", "item/tool/requestUserInput",
+    "item/tool/call", "turn/start", "turn/started", "turn/completed",
+})
 
 
 class Blocked(Exception):
@@ -64,6 +74,31 @@ class Writer:
         self.stream.flush()
         self.writes += 1
         self.phase += 1
+
+
+def rejection_shape(value, expected):
+    """Fixed categories, never an additional acceptance path or raw values."""
+    if not isinstance(value, dict):
+        return "envelope_not_object", None
+    if "method" in value:
+        method = value["method"]
+        label = method if isinstance(method, str) and method in DIAGNOSTIC_METHODS else "unknown"
+        if not isinstance(method, str):
+            return "method_type", label
+        if "id" in value:
+            return "server_request", label
+        return "unexpected_notification", label
+    if "id" not in value:
+        return "response_id_missing", None
+    if type(value["id"]) is not int:
+        return "response_id_type", None
+    if value["id"] != expected:
+        return "response_id_mismatch", None
+    if set(value) == {"id", "result"}:
+        return "result_type", None
+    if set(value) == {"id", "error"}:
+        return "error_type", None
+    return "response_fields", None
 
 
 def inspect_thread(result, workspace, model):
@@ -141,8 +176,13 @@ def start_thread_only(executable, digest, workspace, model):
                         value = cli.parse_json(raw)
                     except relay.RelayError:
                         raise Blocked("invalid_json") from None
+                    def reject():
+                        category, method = rejection_shape(value, expected)
+                        if method is not None:
+                            report["method"] = method
+                        raise Blocked(category)
                     if not isinstance(value, dict):
-                        raise Blocked("unexpected_envelope")
+                        reject()
                     if expected == 1 and value.get("method") == "remoteControl/status/changed":
                         p = value.get("params")
                         if (remote_seen or set(value) not in ({"method", "params"}, {"method", "params", "emittedAtMs"})
@@ -151,15 +191,17 @@ def start_thread_only(executable, digest, workspace, model):
                                 or set(p) != {"status", "serverName", "installationId", "environmentId"}
                                 or p["status"] != "disabled" or p["environmentId"] is not None
                                 or not isinstance(p["serverName"], str) or not isinstance(p["installationId"], str)):
-                            raise Blocked("unexpected_notification")
+                            # Preserve the exact existing remote snapshot gate.
+                            report["method"] = "remoteControl/status/changed"
+                            raise Blocked("remote_snapshot_rejected")
                         remote_seen = True
                         continue
                     if type(value.get("id")) is not int or value["id"] != expected:
-                        raise Blocked("unexpected_envelope")
+                        reject()
                     if set(value) == {"id", "error"} and isinstance(value["error"], dict):
                         raise Blocked("rpc_error")
                     if set(value) != {"id", "result"} or not isinstance(value["result"], dict):
-                        raise Blocked("unexpected_envelope")
+                        reject()
                     return value["result"]
                 raise Blocked("timeout")
 

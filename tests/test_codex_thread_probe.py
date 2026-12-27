@@ -43,6 +43,20 @@ with Path("writes").open("w",encoding="utf8") as log:
         if mode=="bad_rpc":emit({"id":1,"error":{"message":"PRIVATE_ERROR","code":-32603}})
         elif mode=="malformed":print('not json',flush=True)
         elif mode=="request":emit({"id":7,"method":"item/commandExecution/requestApproval","params":{}})
+        elif mode=="not_object":emit(["PRIVATE"])
+        elif mode=="wrong_id_type":emit({"id":"PRIVATE","result":result})
+        elif mode=="bool_id":emit({"id":True,"result":result})
+        elif mode=="missing_id":emit({"result":result})
+        elif mode=="extra_field":emit({"id":1,"result":result,"PRIVATE_FIELD":True})
+        elif mode=="bad_result":emit({"id":1,"result":["PRIVATE"]})
+        elif mode=="bad_error":emit({"id":1,"error":"PRIVATE"})
+        elif mode=="known_notification":emit({"method":"thread/started","params":{"thread":"PRIVATE"}})
+        elif mode=="unknown_private":emit({"method":"PRIVATE_METHOD","params":{"private":"PRIVATE"}})
+        elif mode=="invalid_method":emit({"method":["PRIVATE"],"params":{}})
+        elif mode=="remote_bad":emit({"method":"remoteControl/status/changed","params":{"status":"PRIVATE"}})
+        elif mode=="remote_good":
+            emit({"method":"remoteControl/status/changed","params":{"status":"disabled","serverName":"PRIVATE","installationId":"PRIVATE","environmentId":None}})
+            emit({"id":1,"result":result})
         elif mode=="timeout":
             import time;time.sleep(3)
         else:emit({"id":1,"result":result})
@@ -59,9 +73,15 @@ class ThreadProbeTests(unittest.TestCase):
             ("network_missing","thread_observed_no_turn",3),
             ("bad_model","field_check",3),("bad_tier","field_check",3),
             ("bad_sandbox","field_check",3),("bad_network","field_check",3),
-            ("bad_init","unexpected_envelope",1),("unknown","unexpected_envelope",3),
-            ("request","unexpected_envelope",3),("bad_rpc","rpc_error",3),
+            ("bad_init","response_id_mismatch",1),("unknown","unexpected_notification",3),
+            ("request","server_request",3),("bad_rpc","rpc_error",3),
             ("malformed","invalid_json",3),("timeout","timeout",3),
+            ("not_object","envelope_not_object",3),("wrong_id_type","response_id_type",3),
+            ("bool_id","response_id_type",3),("missing_id","response_id_missing",3),
+            ("extra_field","response_fields",3),("bad_result","result_type",3),
+            ("bad_error","error_type",3),("known_notification","unexpected_notification",3),
+            ("unknown_private","unexpected_notification",3),("invalid_method","method_type",3),
+            ("remote_bad","remote_snapshot_rejected",3),("remote_good","thread_observed_no_turn",3),
         ):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
                 work=Path(tmp)
@@ -76,6 +96,13 @@ class ThreadProbeTests(unittest.TestCase):
                 self.assertEqual(result["provider_turns"],0)
                 self.assertEqual(result["status"],"blocked")
                 self.assertEqual(result["category"],category)
+                self.assertEqual(result["phase"], "thread_response" if category in {
+                    "thread_observed_no_turn", "field_check"} else
+                    ("initialize" if mode=="bad_init" else "thread_start"))
+                labels={"unknown":"turn/start","request":"item/commandExecution/requestApproval",
+                        "known_notification":"thread/started","unknown_private":"unknown",
+                        "invalid_method":"unknown","remote_bad":"remoteControl/status/changed"}
+                self.assertEqual(result.get("method"),labels.get(mode))
                 self.assertNotIn("PRIVATE",json.dumps(result))
                 self.assertNotIn(str(work),json.dumps(result))
                 self.assertNotIn("synthetic-model",json.dumps(result))

@@ -68,3 +68,10 @@ attestation. Missing, mismatched or unexpected RPC responses, stderr, or a
 timeout block the diagnostic. Do not relax the sandbox or approval policy to
 make an environmental failure pass. An operator must separately inspect the
 official client locally for any failing phase.
+
+The blocked response classifier distinguishes non-object envelopes, unknown or
+unexpected notifications, server requests, invalid method types, missing,
+wrong-type or mismatched response IDs, unexpected field sets, invalid
+result/error types, and rejected remote-control snapshots. Only fixed known
+method labels or `unknown` appear in reports; IDs and arbitrary method names
+are never emitted. These labels do not change the receive or send allowlists.
