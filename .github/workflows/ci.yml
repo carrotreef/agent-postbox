@@ -22,8 +22,8 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Mock roundtable demo
         run: python examples/roundtable_demo.py
-      - name: Offline assignment and feedback demo
-        run: python examples/workflow_demo.py
+      - name: Reproducible workflow acceptance matrix
+        run: python examples/workflow_acceptance.py
 
   mcp-bridge:
     strategy:
