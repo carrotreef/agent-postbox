@@ -214,11 +214,15 @@ STARTUP_PLAN_TYPES = frozenset({
 })
 
 
+def notification_envelope(value):
+    return (set(value) in ({"method", "params"}, {"method", "params", "emittedAtMs"})
+            and ("emittedAtMs" not in value or
+                 (type(value["emittedAtMs"]) is int and value["emittedAtMs"] >= 0)))
+
+
 def routing_ready_notice(value):
     """Check only the exact documented initial-routing shape; discard payload."""
-    if (set(value) not in ({"method", "params"}, {"method", "params", "emittedAtMs"})
-            or ("emittedAtMs" in value and
-                (type(value["emittedAtMs"]) is not int or value["emittedAtMs"] < 0))):
+    if not notification_envelope(value):
         return False
     params = value.get("params")
     if (not isinstance(params, dict) or not set(params) <= {"reason", "authMode", "planType"}
@@ -229,6 +233,52 @@ def routing_ready_notice(value):
         if item is not None and (type(item) is not str or item not in allowed):
             return False
     return True
+
+
+def disabled_remote_snapshot(value):
+    p = value.get("params")
+    return (notification_envelope(value) and isinstance(p, dict)
+            and set(p) == {"status", "serverName", "installationId", "environmentId"}
+            and p["status"] == "disabled" and p["environmentId"] is None
+            and isinstance(p["serverName"], str) and isinstance(p["installationId"], str))
+
+
+class StartupWindow:
+    """Narrow 0.180.0 thread-response phase; no send or dispatch authority.
+
+    Startup queues warnings + remote snapshot, then account routing and
+    broadcasts. Skills invalidation is independent; notices can arrive in any
+    order, and none replaces the correlated response. One of each at most.
+    """
+    MAX_NOTICES = 3
+
+    def __init__(self):
+        self.seen = set()
+
+    def consume(self, value, expected, report):
+        method = value.get("method")
+        if not isinstance(method, str):
+            return False
+        if method == "account/updated" and "id" not in value:
+            category = "routing_notice_rejected"
+            valid = routing_ready_notice(value)
+            flag = "routing_ready_notice_observed"
+        elif method == "remoteControl/status/changed" and expected == 1:
+            category = "remote_snapshot_rejected"
+            valid = disabled_remote_snapshot(value)
+            flag = "disabled_remote_snapshot_observed"
+        elif method == "skills/changed" and "id" not in value:
+            category = "skills_notice_rejected"
+            valid = notification_envelope(value) and type(value.get("params")) is dict and value["params"] == {}
+            flag = "skills_notice_observed"
+        else:
+            return False
+        if expected != 1 or not valid or method in self.seen or len(self.seen) >= self.MAX_NOTICES:
+            report["method"] = method
+            raise Blocked(category)
+        self.seen.add(method)
+        report[flag] = True
+        return True
 
 
 def inspect_thread(result, workspace, model):
@@ -287,11 +337,9 @@ def start_thread_only(executable, digest, workspace, model):
             worker.start()
             writer = Writer(proc.stdin, workspace, model)
             deadline = time.monotonic() + cli.TIMEOUT
-            remote_seen = False
-            routing_seen = False
+            startup = StartupWindow()
 
             def receive(expected):
-                nonlocal remote_seen, routing_seen
                 while time.monotonic() < deadline:
                     if os.fstat(stderr.fileno()).st_size:
                         raise Blocked("stderr")
@@ -314,28 +362,8 @@ def start_thread_only(executable, digest, workspace, model):
                         raise Blocked(category)
                     if not isinstance(value, dict):
                         reject()
-                    if value.get("method") == "account/updated" and "id" not in value:
-                        # Only one positive startup-routing notice before the
-                        # matching thread response; never account/read, no fields saved.
-                        if expected != 1 or routing_seen or not routing_ready_notice(value):
-                            report["method"] = "account/updated"
-                            raise Blocked("routing_notice_rejected")
-                        routing_seen = True
-                        report["routing_ready_notice_observed"] = True
+                    if startup.consume(value, expected, report):
                         del value, raw
-                        continue
-                    if expected == 1 and value.get("method") == "remoteControl/status/changed":
-                        p = value.get("params")
-                        if (remote_seen or set(value) not in ({"method", "params"}, {"method", "params", "emittedAtMs"})
-                                or ("emittedAtMs" in value and (type(value["emittedAtMs"]) is not int or value["emittedAtMs"] < 0))
-                                or not isinstance(p, dict)
-                                or set(p) != {"status", "serverName", "installationId", "environmentId"}
-                                or p["status"] != "disabled" or p["environmentId"] is not None
-                                or not isinstance(p["serverName"], str) or not isinstance(p["installationId"], str)):
-                            # Preserve the exact existing remote snapshot gate.
-                            report["method"] = "remoteControl/status/changed"
-                            raise Blocked("remote_snapshot_rejected")
-                        remote_seen = True
                         continue
                     if type(value.get("id")) is not int or value["id"] != expected:
                         reject()

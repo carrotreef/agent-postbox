@@ -100,3 +100,21 @@ or other reasons, malformed params, duplicate or out-of-phase notices and
 server requests fail closed. The report may signal a boolean notice observed;
 it never includes account values or payload. No account/read, extra writes,
 turn/start, billing assertion, or dispatch authorization follows.
+
+### Bounded startup notification window
+
+The [pinned initialization implementation](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server/src/message_processor.rs#L886-L918)
+queues config warnings and the remote snapshot before joining broadcasts.
+The account-routing readiness and [skills watcher](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server/src/skills_watcher.rs#L134-L168)
+may arrive asynchronously. The latter clears the skill cache and emits an
+empty notification; the probe neither reads nor caches skills.
+
+One centralized thread-response window recognizes three optional, independent
+one-use notices: exact disabled remote snapshot, exact positive routing
+readiness, and strictly empty `skills/changed` params. The common envelope
+has no ID and permits only a valid optional timestamp. Any order is allowed
+but no more than three accepted notices in total, inside the existing time,
+queue and byte bounds; the correlated thread response remains mandatory.
+No warnings, unknown notifications, interactive requests or additional
+outbound operations are authorized. This is a deliberately narrow policy,
+not a claim to enumerate all possible server startup events.

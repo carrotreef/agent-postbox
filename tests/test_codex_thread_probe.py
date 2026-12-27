@@ -21,8 +21,10 @@ with Path("writes").open("w",encoding="utf8") as log:
  def emit(msg):print(json.dumps(msg),flush=True)
  routing={"method":"account/updated","params":{"reason":"workspaceRoutingReady","authMode":"chatgpt","planType":"plus"}}
  remote={"method":"remoteControl/status/changed","params":{"status":"disabled","serverName":"PRIVATE","installationId":"PRIVATE","environmentId":None}}
+ skills={"method":"skills/changed","params":{}}
  request=receive()
  if mode=="routing_early":emit(routing)
+ if mode=="skills_early":emit(skills)
  if mode=="stderr":
     print("private diagnostic",file=sys.stderr,flush=True)
  if mode=="bad_init": emit({"id":9,"result":{}})
@@ -90,6 +92,30 @@ with Path("writes").open("w",encoding="utf8") as log:
                 if mode=="routing_later_unknown":emit({"method":"PRIVATE","params":{}})
                 if mode=="routing_later_bad_response":emit({"id":2,"result":result})
                 else:emit({"id":1,"result":result})
+        elif mode.startswith("order_"):
+            for name in mode[6:]:emit({"r":remote,"a":routing,"s":skills}[name])
+            emit({"id":1,"result":result})
+        elif mode.startswith("skills_"):
+            n={"method":"skills/changed","params":{}}
+            if mode=="skills_timestamp":n["emittedAtMs"]=1
+            if mode=="skills_missing":del n["params"]
+            if mode=="skills_null":n["params"]=None
+            if mode=="skills_nonempty":n["params"]={"PRIVATE":"PRIVATE"}
+            if mode=="skills_extra":n["PRIVATE"]=True
+            if mode=="skills_bad_timestamp":n["emittedAtMs"]=-1
+            if mode=="skills_request":n["id"]=1
+            if mode=="skills_duplicate":emit(n)
+            if mode=="skills_budget":emit(remote);emit(routing);emit(n)
+            emit(n)
+            if mode=="skills_later_warning":emit({"method":"configWarning","params":{"PRIVATE":"PRIVATE"}})
+            if mode=="skills_later_request":emit({"method":"item/permissions/requestApproval","id":7,"params":{"PRIVATE":"PRIVATE"}})
+            if mode=="skills_later_unknown":emit({"method":"PRIVATE","params":{}})
+            if mode=="skills_later_wrong_id":emit({"id":7,"result":result})
+            elif mode=="skills_no_result":
+                import time;time.sleep(3)
+            else:emit({"id":1,"result":result})
+        elif mode=="remote_duplicate":
+            emit(remote);emit(remote);emit({"id":1,"result":result})
         elif mode=="timeout":
             import time;time.sleep(3)
         else:emit({"id":1,"result":result})
@@ -116,7 +142,7 @@ class ThreadProbeTests(unittest.TestCase):
             ("unknown_private","unexpected_notification",3),("invalid_method","method_type",3),
             ("remote_bad","remote_snapshot_rejected",3),("remote_good","thread_observed_no_turn",3),
             ("startup_notification","unexpected_notification",3),("config_notification","unexpected_notification",3),
-            ("skills_notification","unexpected_notification",3),("permissions_request","server_request",3),
+            ("skills_notification","skills_notice_rejected",3),("permissions_request","server_request",3),
             ("routing_early","routing_notice_rejected",1),
             ("routing_normal","thread_observed_no_turn",3),("routing_remote_first","thread_observed_no_turn",3),
             ("routing_remote_last","thread_observed_no_turn",3),("routing_timestamp","thread_observed_no_turn",3),
@@ -129,12 +155,24 @@ class ThreadProbeTests(unittest.TestCase):
             ("routing_negative_timestamp","routing_notice_rejected",3),("routing_duplicate","routing_notice_rejected",3),
             ("routing_request","server_request",3),("routing_later_unknown","unexpected_notification",3),
             ("routing_later_bad_response","response_id_mismatch",3),
+            ("skills_early","skills_notice_rejected",1),("skills_normal","thread_observed_no_turn",3),
+            ("skills_timestamp","thread_observed_no_turn",3),
+            ("skills_missing","skills_notice_rejected",3),("skills_null","skills_notice_rejected",3),
+            ("skills_nonempty","skills_notice_rejected",3),("skills_extra","skills_notice_rejected",3),
+            ("skills_bad_timestamp","skills_notice_rejected",3),("skills_request","server_request",3),
+            ("skills_duplicate","skills_notice_rejected",3),("skills_budget","skills_notice_rejected",3),
+            ("skills_later_warning","unexpected_notification",3),("skills_later_request","server_request",3),
+            ("skills_later_unknown","unexpected_notification",3),("skills_later_wrong_id","response_id_mismatch",3),
+            ("skills_no_result","timeout",3),("remote_duplicate","remote_snapshot_rejected",3),
+            ("order_ras","thread_observed_no_turn",3),("order_rsa","thread_observed_no_turn",3),
+            ("order_ars","thread_observed_no_turn",3),("order_asr","thread_observed_no_turn",3),
+            ("order_sra","thread_observed_no_turn",3),("order_sar","thread_observed_no_turn",3),
         ):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
                 work=Path(tmp)
                 (work/"app-server").write_text(CHILD,encoding="utf8")
                 (work/"mode").write_text(mode,encoding="utf8")
-                with patch.object(probe.cli,"TIMEOUT",1 if mode=="timeout" else 10):
+                with patch.object(probe.cli,"TIMEOUT",1 if mode in {"timeout","skills_no_result"} else 10):
                     result=probe.start_thread_only(exe,digest,work,"synthetic-model")
                 calls=[json.loads(line) for line in (work/"writes").read_text().splitlines()]
                 self.assertEqual([x["method"] for x in calls],list(probe.METHODS[:count]))
@@ -145,7 +183,7 @@ class ThreadProbeTests(unittest.TestCase):
                 self.assertEqual(result["category"],category)
                 self.assertEqual(result["phase"], "thread_response" if category in {
                     "thread_observed_no_turn", "field_check"} else
-                    ("initialize" if mode in {"bad_init","routing_early"} else "thread_start"))
+                    ("initialize" if mode in {"bad_init","routing_early","skills_early"} else "thread_start"))
                 labels={"unknown":"unknown","request":"item/commandExecution/requestApproval",
                         "known_notification":"thread/started","unknown_private":"unknown",
                         "invalid_method":"unknown","remote_bad":"remoteControl/status/changed",
@@ -154,11 +192,22 @@ class ThreadProbeTests(unittest.TestCase):
                 if category=="routing_notice_rejected" or mode=="routing_request":
                     labels[mode]="account/updated"
                 if mode=="routing_later_unknown":labels[mode]="unknown"
+                if category=="skills_notice_rejected" or mode=="skills_request":labels[mode]="skills/changed"
+                if mode=="skills_later_warning":labels[mode]="configWarning"
+                if mode=="skills_later_request":labels[mode]="item/permissions/requestApproval"
+                if mode=="skills_later_unknown":labels[mode]="unknown"
+                if mode=="remote_duplicate":labels[mode]="remoteControl/status/changed"
                 self.assertEqual(result.get("method"),labels.get(mode))
                 observed=(mode.startswith("routing_") and
                           (category=="thread_observed_no_turn" or mode in {
                               "routing_duplicate","routing_later_unknown","routing_later_bad_response"}))
+                observed=observed or mode.startswith("order_") or mode=="skills_budget"
                 self.assertEqual(result.get("routing_ready_notice_observed",False),observed)
+                skill_observed=(mode.startswith("order_") or mode in {
+                    "skills_normal","skills_timestamp","skills_duplicate","skills_budget",
+                    "skills_later_warning","skills_later_request","skills_later_unknown",
+                    "skills_later_wrong_id","skills_no_result"})
+                self.assertEqual(result.get("skills_notice_observed",False),skill_observed)
                 self.assertNotIn("workspaceRoutingReady",json.dumps(result))
                 self.assertNotIn('"chatgpt"',json.dumps(result))
                 self.assertNotIn('"plus"',json.dumps(result))
