@@ -86,3 +86,17 @@ source; tests pin the sorted-list digest and counts. Known-but-disallowed
 notifications and requests remain blocked. Client-only methods and unknown
 strings are labeled `unknown`; no dynamic schema loading or raw response
 logging is used at runtime.
+
+For official v0.180.0 only the documented initial workspace-routing notification
+shape is additionally recognized while waiting for the thread/start result.
+The [pinned app-server routing documentation](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server/README.md#L964-L970)
+distinguishes the positive `workspaceRoutingReady` reason from login/logout
+or workspace switch (null reason). The exact
+[AccountUpdatedNotification schema](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server-protocol/schema/json/v2/AccountUpdatedNotification.json)
+provides nullable fixed enum shapes. At most one such no-ID notice is consumed,
+with only documented fields and a valid optional timestamp; it is discarded
+immediately and the correlated thread result is still required. Missing/null
+or other reasons, malformed params, duplicate or out-of-phase notices and
+server requests fail closed. The report may signal a boolean notice observed;
+it never includes account values or payload. No account/read, extra writes,
+turn/start, billing assertion, or dispatch authorization follows.

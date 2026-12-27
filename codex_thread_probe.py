@@ -199,6 +199,38 @@ def rejection_shape(value, expected):
     return "response_fields", None
 
 
+# Pin nullable enum shapes from AccountUpdatedNotification.json v0.180.0,
+# blob 04d74731eda2ac0b6750964aede29f6504adc897. No account value is logged.
+STARTUP_AUTH_MODES = frozenset({
+    "apikey", "chatgpt", "chatgptAuthTokens", "headers", "agentIdentity",
+    "personalAccessToken", "bedrockApiKey", "bedrockAccessKeys",
+})
+STARTUP_PLAN_TYPES = frozenset({
+    "free", "go", "plus", "pro", "prolite", "promax", "team",
+    "self_serve_business_prolite", "self_serve_business_usage_based", "business",
+    "ent26", "hc_consumption", "law", "finserv", "enterprise_cbp_automation",
+    "enterprise_cbp_usage_based", "enterprise", "edu", "edu_plus", "edu_pro",
+    "sci", "sci_plus", "unknown",
+})
+
+
+def routing_ready_notice(value):
+    """Check only the exact documented initial-routing shape; discard payload."""
+    if (set(value) not in ({"method", "params"}, {"method", "params", "emittedAtMs"})
+            or ("emittedAtMs" in value and
+                (type(value["emittedAtMs"]) is not int or value["emittedAtMs"] < 0))):
+        return False
+    params = value.get("params")
+    if (not isinstance(params, dict) or not set(params) <= {"reason", "authMode", "planType"}
+            or params.get("reason") != "workspaceRoutingReady"):
+        return False
+    for key, allowed in (("authMode", STARTUP_AUTH_MODES), ("planType", STARTUP_PLAN_TYPES)):
+        item = params.get(key)
+        if item is not None and (type(item) is not str or item not in allowed):
+            return False
+    return True
+
+
 def inspect_thread(result, workspace, model):
     names = ("approvalPolicy", "approvalsReviewer", "cwd", "model", "modelProvider",
              "sandbox", "serviceTier", "instructionSources", "thread")
@@ -256,9 +288,10 @@ def start_thread_only(executable, digest, workspace, model):
             writer = Writer(proc.stdin, workspace, model)
             deadline = time.monotonic() + cli.TIMEOUT
             remote_seen = False
+            routing_seen = False
 
             def receive(expected):
-                nonlocal remote_seen
+                nonlocal remote_seen, routing_seen
                 while time.monotonic() < deadline:
                     if os.fstat(stderr.fileno()).st_size:
                         raise Blocked("stderr")
@@ -281,6 +314,16 @@ def start_thread_only(executable, digest, workspace, model):
                         raise Blocked(category)
                     if not isinstance(value, dict):
                         reject()
+                    if value.get("method") == "account/updated" and "id" not in value:
+                        # Only one positive startup-routing notice before the
+                        # matching thread response; never account/read, no fields saved.
+                        if expected != 1 or routing_seen or not routing_ready_notice(value):
+                            report["method"] = "account/updated"
+                            raise Blocked("routing_notice_rejected")
+                        routing_seen = True
+                        report["routing_ready_notice_observed"] = True
+                        del value, raw
+                        continue
                     if expected == 1 and value.get("method") == "remoteControl/status/changed":
                         p = value.get("params")
                         if (remote_seen or set(value) not in ({"method", "params"}, {"method", "params", "emittedAtMs"})

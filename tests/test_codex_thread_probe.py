@@ -19,7 +19,10 @@ with Path("writes").open("w",encoding="utf8") as log:
     if not raw:return None
     log.write(raw);log.flush();return json.loads(raw)
  def emit(msg):print(json.dumps(msg),flush=True)
+ routing={"method":"account/updated","params":{"reason":"workspaceRoutingReady","authMode":"chatgpt","planType":"plus"}}
+ remote={"method":"remoteControl/status/changed","params":{"status":"disabled","serverName":"PRIVATE","installationId":"PRIVATE","environmentId":None}}
  request=receive()
+ if mode=="routing_early":emit(routing)
  if mode=="stderr":
     print("private diagnostic",file=sys.stderr,flush=True)
  if mode=="bad_init": emit({"id":9,"result":{}})
@@ -61,6 +64,32 @@ with Path("writes").open("w",encoding="utf8") as log:
         elif mode=="remote_good":
             emit({"method":"remoteControl/status/changed","params":{"status":"disabled","serverName":"PRIVATE","installationId":"PRIVATE","environmentId":None}})
             emit({"id":1,"result":result})
+        elif mode.startswith("routing_"):
+            n={"method":"account/updated","params":dict(routing["params"])}
+            if mode=="routing_remote_first":emit(remote)
+            if mode=="routing_remote_last":
+                emit(n);emit(remote);emit({"id":1,"result":result})
+            else:
+                if mode=="routing_null_fields":n["params"]={"reason":"workspaceRoutingReady","authMode":None,"planType":None}
+                if mode=="routing_omitted_fields":n["params"]={"reason":"workspaceRoutingReady"}
+                if mode=="routing_timestamp":n["emittedAtMs"]=0
+                if mode=="routing_missing_reason":del n["params"]["reason"]
+                if mode=="routing_null_reason":n["params"]["reason"]=None
+                if mode=="routing_unknown_reason":n["params"]["reason"]="unknown"
+                if mode=="routing_canary_reason":n["params"]["reason"]="PRIVATE"
+                if mode=="routing_bad_auth":n["params"]["authMode"]="PRIVATE"
+                if mode=="routing_bad_plan":n["params"]["planType"]={"PRIVATE":"PRIVATE"}
+                if mode=="routing_extra_params":n["params"]["accountId"]="PRIVATE"
+                if mode=="routing_bad_params":n["params"]=["PRIVATE"]
+                if mode=="routing_extra_envelope":n["PRIVATE"]=True
+                if mode=="routing_bad_timestamp":n["emittedAtMs"]=True
+                if mode=="routing_negative_timestamp":n["emittedAtMs"]=-1
+                if mode=="routing_request":n["id"]=1
+                if mode=="routing_duplicate":emit(n)
+                emit(n)
+                if mode=="routing_later_unknown":emit({"method":"PRIVATE","params":{}})
+                if mode=="routing_later_bad_response":emit({"id":2,"result":result})
+                else:emit({"id":1,"result":result})
         elif mode=="timeout":
             import time;time.sleep(3)
         else:emit({"id":1,"result":result})
@@ -88,6 +117,18 @@ class ThreadProbeTests(unittest.TestCase):
             ("remote_bad","remote_snapshot_rejected",3),("remote_good","thread_observed_no_turn",3),
             ("startup_notification","unexpected_notification",3),("config_notification","unexpected_notification",3),
             ("skills_notification","unexpected_notification",3),("permissions_request","server_request",3),
+            ("routing_early","routing_notice_rejected",1),
+            ("routing_normal","thread_observed_no_turn",3),("routing_remote_first","thread_observed_no_turn",3),
+            ("routing_remote_last","thread_observed_no_turn",3),("routing_timestamp","thread_observed_no_turn",3),
+            ("routing_null_fields","thread_observed_no_turn",3),("routing_omitted_fields","thread_observed_no_turn",3),
+            ("routing_missing_reason","routing_notice_rejected",3),("routing_null_reason","routing_notice_rejected",3),
+            ("routing_unknown_reason","routing_notice_rejected",3),("routing_canary_reason","routing_notice_rejected",3),
+            ("routing_bad_auth","routing_notice_rejected",3),("routing_bad_plan","routing_notice_rejected",3),
+            ("routing_extra_params","routing_notice_rejected",3),("routing_bad_params","routing_notice_rejected",3),
+            ("routing_extra_envelope","routing_notice_rejected",3),("routing_bad_timestamp","routing_notice_rejected",3),
+            ("routing_negative_timestamp","routing_notice_rejected",3),("routing_duplicate","routing_notice_rejected",3),
+            ("routing_request","server_request",3),("routing_later_unknown","unexpected_notification",3),
+            ("routing_later_bad_response","response_id_mismatch",3),
         ):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
                 work=Path(tmp)
@@ -104,13 +145,23 @@ class ThreadProbeTests(unittest.TestCase):
                 self.assertEqual(result["category"],category)
                 self.assertEqual(result["phase"], "thread_response" if category in {
                     "thread_observed_no_turn", "field_check"} else
-                    ("initialize" if mode=="bad_init" else "thread_start"))
+                    ("initialize" if mode in {"bad_init","routing_early"} else "thread_start"))
                 labels={"unknown":"unknown","request":"item/commandExecution/requestApproval",
                         "known_notification":"thread/started","unknown_private":"unknown",
                         "invalid_method":"unknown","remote_bad":"remoteControl/status/changed",
                         "startup_notification":"mcpServer/startupStatus/updated","config_notification":"configWarning",
                         "skills_notification":"skills/changed","permissions_request":"item/permissions/requestApproval"}
+                if category=="routing_notice_rejected" or mode=="routing_request":
+                    labels[mode]="account/updated"
+                if mode=="routing_later_unknown":labels[mode]="unknown"
                 self.assertEqual(result.get("method"),labels.get(mode))
+                observed=(mode.startswith("routing_") and
+                          (category=="thread_observed_no_turn" or mode in {
+                              "routing_duplicate","routing_later_unknown","routing_later_bad_response"}))
+                self.assertEqual(result.get("routing_ready_notice_observed",False),observed)
+                self.assertNotIn("workspaceRoutingReady",json.dumps(result))
+                self.assertNotIn('"chatgpt"',json.dumps(result))
+                self.assertNotIn('"plus"',json.dumps(result))
                 self.assertNotIn("PRIVATE",json.dumps(result))
                 self.assertNotIn(str(work),json.dumps(result))
                 self.assertNotIn("synthetic-model",json.dumps(result))
