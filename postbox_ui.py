@@ -26,6 +26,7 @@ import handoff
 
 HOST = "127.0.0.1"
 MAX_FORM = 128 * 1024
+REJECT_DRAIN_SECONDS = 1.0
 PAGE_SIZE = 30
 # Derived display state only; expired claims are eligible for ordinary claim().
 DISPLAY_STATUS = "CASE WHEN status='claimed' AND lease_until<=? THEN 'expired' ELSE status END"
@@ -1089,7 +1090,42 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, sqlite3.Error, ValueError, UnicodeError):
             self.error_page(503, "Mailbox cannot be read safely right now.")
 
+    def discard_rejected_post(self):
+        """Consume only known bounded framing, never parse or authorize it.
+
+        Some TCP stacks reset a connection closed with unread request bytes.
+        Preserve the rejection status, but give already-sent bounded form bytes
+        a short, absolute deadline to arrive. Invalid framing is never drained.
+        """
+        if self.headers.get_all("Transfer-Encoding") or self.headers.get_all("Expect"):
+            return
+        lengths = self.headers.get_all("Content-Length") or []
+        if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,9}", lengths[0]):
+            return
+        remaining = int(lengths[0])
+        if not 1 <= remaining <= MAX_FORM:
+            return
+        deadline = time.monotonic() + REJECT_DRAIN_SECONDS
+        previous_timeout = self.connection.gettimeout()
+        try:
+            while remaining:
+                timeout = deadline - time.monotonic()
+                if timeout <= 0:
+                    break
+                self.connection.settimeout(timeout)
+                chunk = self.rfile.read1(min(remaining, 8192))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except OSError:
+            # Incomplete/aborted rejected input stays rejected. This is not
+            # a success path and does not swallow HTTP response errors.
+            pass
+        finally:
+            self.connection.settimeout(previous_timeout)
+
     def do_POST(self):
+        body_started = False
         try:
             parsed = self.guard(post=True)
             if parsed.path not in POST_FIELDS or parsed.query:
@@ -1103,6 +1139,7 @@ class Handler(BaseHTTPRequestHandler):
             count = int(length)
             if not 1 <= count <= MAX_FORM:
                 raise RequestError(413, "Form exceeds the byte limit.")
+            body_started = True
             body = self.rfile.read(count)
             if len(body) != count:
                 raise RequestError(400, "Incomplete request body.")
@@ -1129,6 +1166,8 @@ class Handler(BaseHTTPRequestHandler):
                 location = url(**params)
             self.respond(303, "", location=location)
         except RequestError as exc:
+            if not body_started:
+                self.discard_rejected_post()
             self.error_page(exc.status, exc.message)
         except relay.RelayError as exc:
             self.error_page(409, str(exc))

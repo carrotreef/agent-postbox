@@ -5,6 +5,8 @@ import queue
 from concurrent.futures import ThreadPoolExecutor
 import re
 import sqlite3
+import socket
+import time
 import subprocess
 import sys
 import tempfile
@@ -524,6 +526,89 @@ class UITests(unittest.TestCase):
         with relay.connect(self.path) as db:
             with self.assertRaises(relay.RelayError):
                 relay.get_row(db, "attack")
+
+    def test_rejected_post_drains_only_bounded_body_before_response(self):
+        token = self.token()
+        form = {"csrf": token, "id": "drain-attack", "sender": "human",
+                "recipient": "worker", "body": "not authorized"}
+        body = urlencode(form).encode("ascii")
+        # Synchronize on the actual reject path: headers arrive first, then
+        # the body. A reset or early response must not count as a pass.
+        drain_entered = threading.Event()
+        real_discard = ui.Handler.discard_rejected_post
+        def observe(handler):
+            drain_entered.set()
+            return real_discard(handler)
+        for name, value in (("Origin", "https://evil.example"),
+                            ("Sec-Fetch-Site", "cross-site"),
+                            ("Host", "evil.example")):
+            with self.subTest(header=name), patch.object(ui.Handler,
+                    "discard_rejected_post", observe):
+                drain_entered.clear()
+                headers = {"Host": self.server.host_header, "Origin": self.server.origin,
+                           "Content-Type": "application/x-www-form-urlencoded",
+                           "Content-Length": str(len(body))}
+                headers[name] = value
+                wire = ("POST /task HTTP/1.0\r\n" + "".join(
+                    f"{k}: {v}\r\n" for k, v in headers.items()) + "\r\n").encode("ascii")
+                with socket.create_connection(self.server.server_address, timeout=3) as sock:
+                    sock.sendall(wire)
+                    self.assertTrue(drain_entered.wait(2))
+                    # Unread body cannot be closed early; the real client can
+                    # still transmit it after the guard has already refused.
+                    sock.sendall(body)
+                    response = http.client.HTTPResponse(sock)
+                    response.begin()
+                    self.assertEqual(response.status, 403)
+                    self.assertIn(b"Request rejected", response.read())
+                    response.close()
+        with relay.connect(self.path) as db:
+            with self.assertRaises(relay.RelayError):
+                relay.get_row(db, "drain-attack")
+
+    def test_rejected_post_invalid_framing_does_not_wait_for_body(self):
+        # Invalid framing is not consumed even if the Origin is rejected.
+        # A short client timeout proves there was no wait for a body.
+        cases = (
+            [("Content-Length", str(ui.MAX_FORM + 1))],
+            [("Content-Length", "20"), ("Content-Length", "20")],
+            [("Transfer-Encoding", "chunked"), ("Content-Length", "20")],
+            [("Expect", "100-continue"), ("Content-Length", "20")],
+            [("Content-Length", "invalid")],
+            [],
+        )
+        for fields in cases:
+            with self.subTest(fields=fields):
+                conn = http.client.HTTPConnection(*self.server.server_address, timeout=.7)
+                try:
+                    conn.putrequest("POST", "/task")
+                    conn.putheader("Origin", "https://evil.example")
+                    for name, value in fields:
+                        conn.putheader(name, value)
+                    conn.endheaders()
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 403)
+                    response.read()
+                finally:
+                    conn.close()
+
+    def test_rejected_post_partial_body_deadline_and_no_mutation(self):
+        with patch.object(ui, "REJECT_DRAIN_SECONDS", .15):
+            conn = http.client.HTTPConnection(*self.server.server_address, timeout=2)
+            try:
+                conn.putrequest("POST", "/task")
+                conn.putheader("Origin", "https://evil.example")
+                conn.putheader("Content-Length", "100")
+                conn.endheaders(b"partial")
+                start = time.monotonic()
+                response = conn.getresponse()
+                self.assertEqual(response.status, 403)
+                response.read()
+                self.assertLess(time.monotonic() - start, 1.5)
+            finally:
+                conn.close()
+        # Rejected connection does not occupy the worker or corrupt the server.
+        self.assertEqual(self.request()[0], 200)
 
     def test_duplicate_host_rejected(self):
         conn = http.client.HTTPConnection(*self.server.server_address, timeout=5)

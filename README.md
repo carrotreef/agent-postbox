@@ -61,7 +61,7 @@ This offline demonstration starts one discussion, runs two mock discussion round
 
 The workflow imports a reviewed structured proposal from an existing assistant session. A preview hash binds the reviewed proposal and conversation before atomic dispatch. A bounded local `watch` synchronizes explicitly shareable terminal task summaries without model calls or a persistent daemon. The discussion remains open until reviewed terminal statuses are synchronized and a human approves finalization. **Assignments are proposals, not execution permission**; workers must be authorized independently, and no task text is executed by Postbox.
 
-[Workflow quickstart and manual bridge](docs/workflow.md) · [Provider safety/verified adapter requirements](docs/roundtable-safety.md)
+[Workflow quickstart and manual bridge](docs/workflow.md) · [Reproducible user workflow acceptance matrix](docs/workflow-acceptance.md) · [Provider safety/verified adapter requirements](docs/roundtable-safety.md)
 
 ## 60-second group discussion
 
