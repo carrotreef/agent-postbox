@@ -118,3 +118,31 @@ queue and byte bounds; the correlated thread response remains mandatory.
 No warnings, unknown notifications, interactive requests or additional
 outbound operations are authorized. This is a deliberately narrow policy,
 not a claim to enumerate all possible server startup events.
+
+
+### Bounded stderr diagnosis (still a blocking condition)
+
+Official [app-server v0.180.0 logging initialization](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server/src/lib.rs#L748-L773)
+supports `LOG_FORMAT=json` alongside `RUST_LOG=warn`. Only the probe child
+gets these settings. No logging suppression, global configuration edit, or
+new RPC is involved. A separate reader captures at most 16 KiB plus one
+overflow-detection byte in memory; no stderr file is written. On stderr
+observation the diagnostic stops, terminates the direct child (POSIX process
+group), and reports only fixed severity/category counts, partial-record and
+truncation flags. A pending reader is bounded by the cleanup timeout; an
+incomplete capture is labeled truncated. At most 16 complete LF/CRLF JSON
+records, with a 2 KiB per-record parsing bound, are inspected. Counts describe
+the captured prefix, not an exhaustive log of a terminated process.
+
+The only named producer is the exact WARN target/message/event name for
+[diagnostic database unavailable](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server/src/lib.rs#L792-L798).
+Unrecognized structured, malformed, overlong, duplicate, partial or oversized
+diagnostics remain blocked. Even the named producer remains blocked; the
+classifier is not an allowlist and does not establish the cause of the actual
+client's warning. Arbitrary targets, field values, raw text, timestamps,
+identifiers, paths, account/configuration details and message hashes are
+never exported. The summary may contain warn/error/unknown counts, one fixed
+producer category plus unknown/malformed/oversize counts, duplicate count and
+bounds flags. A valid thread response accompanied by stderr is not success.
+The send allowlist, read-only sandbox, never-approval policy and zero-turn
+boundary are unchanged.

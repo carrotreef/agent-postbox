@@ -10,7 +10,7 @@ from unittest.mock import patch
 import codex_thread_probe as probe
 
 CHILD = r'''
-import json,sys
+import json,sys,os,time
 from pathlib import Path
 mode=Path("mode").read_text()
 with Path("writes").open("w",encoding="utf8") as log:
@@ -26,7 +26,10 @@ with Path("writes").open("w",encoding="utf8") as log:
  if mode=="routing_early":emit(routing)
  if mode=="skills_early":emit(skills)
  if mode=="stderr":
-    print("private diagnostic",file=sys.stderr,flush=True)
+    print("PRIVATE startup diagnostic",file=sys.stderr,flush=True)
+    time.sleep(2)
+ if mode=="stderr_timeout":
+    time.sleep(3)
  if mode=="bad_init": emit({"id":9,"result":{}})
  else:emit({"id":0,"result":{"secret":"PRIVATE"}})
  note=receive()
@@ -38,6 +41,25 @@ with Path("writes").open("w",encoding="utf8") as log:
                 "approvalsReviewer":"user","modelProvider":"private-provider",
                 "sandbox":{"type":"readOnly","networkAccess":False},
                 "serviceTier":None,"thread":{"ephemeral":True,"id":"PRIVATE_THREAD"}}
+        if mode.startswith("stderr_") and mode!="stderr_timeout":
+            assert os.environ["LOG_FORMAT"]=="json" and os.environ["RUST_LOG"]=="warn"
+            def logline(level="WARN", target="codex_app_server::log_dir", message="diagnostic database unavailable", event="diagnostic_database_unavailable"):
+                return json.dumps({"timestamp":"PRIVATE_TIMESTAMP","level":level,"target":target,
+                    "fields":{"message":message,"event.name":event,"error":"PRIVATE_CREDENTIAL /private/path",
+                    "account":"PRIVATE_ACCOUNT"},"spans":[{"id":"PRIVATE_ID"}]}).encode()+b"\n"
+            known=logline()
+            payload={"stderr_known":known,"stderr_crlf":known.replace(b"\n",b"\r\n"),
+                     "stderr_mixed":known+logline("ERROR","PRIVATE_TARGET","PRIVATE_MESSAGE","PRIVATE_EVENT"),
+                     "stderr_dup":known*2,"stderr_unknown":logline("WARN","PRIVATE_TARGET","PRIVATE_MESSAGE","PRIVATE_EVENT"),
+                     "stderr_wrong_level":logline("TRACE"),"stderr_wrong_target":logline(target="PRIVATE"),
+                     "stderr_wrong_event":logline(event="PRIVATE"),"stderr_plain":b"PRIVATE plain\n",
+                     "stderr_binary":b"\xffPRIVATE\n","stderr_partial":known[:-1],
+                     "stderr_long":b"P"*3000+b"\n","stderr_bound":b"PRIVATE"*10000,
+                     "stderr_many":known*24,"stderr_then_response":known}.get(mode)
+            if payload is not None:
+                sys.stderr.buffer.write(payload);sys.stderr.buffer.flush()
+                if mode=="stderr_then_response":emit({"id":1,"result":result})
+                time.sleep(3)
         if mode=="bad_model":result["model"]="PRIVATE_MODEL"
         if mode=="bad_sandbox":result["sandbox"]={"type":"workspaceWrite"}
         if mode=="bad_network":result["sandbox"]["networkAccess"]=True
@@ -214,6 +236,49 @@ class ThreadProbeTests(unittest.TestCase):
                 self.assertNotIn("PRIVATE",json.dumps(result))
                 self.assertNotIn(str(work),json.dumps(result))
                 self.assertNotIn("synthetic-model",json.dumps(result))
+
+    def test_stderr_is_bounded_classified_never_accepted(self):
+        exe=Path(sys.executable).resolve()
+        digest=hashlib.sha256(exe.read_bytes()).hexdigest()
+        for mode, expected, count in (
+            ("stderr","malformed",1), ("stderr_known","diagnostic_database_unavailable",3),
+            ("stderr_crlf","diagnostic_database_unavailable",3),
+            ("stderr_mixed","unknown",3), ("stderr_dup","diagnostic_database_unavailable",3),
+            ("stderr_unknown","unknown",3), ("stderr_wrong_level","unknown",3),
+            ("stderr_wrong_target","unknown",3),("stderr_wrong_event","unknown",3),
+            ("stderr_plain","malformed",3), ("stderr_binary","malformed",3),
+            ("stderr_partial",None,3), ("stderr_long","oversize",3),
+            ("stderr_bound",None,3), ("stderr_many","diagnostic_database_unavailable",3),
+            ("stderr_then_response","diagnostic_database_unavailable",3),
+            ("stderr_timeout",None,1),
+        ):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                work=Path(tmp)
+                (work/"app-server").write_text(CHILD,encoding="utf8")
+                (work/"mode").write_text(mode,encoding="utf8")
+                with patch.object(probe.cli,"TIMEOUT",1 if mode=="stderr_timeout" else 10):
+                    result=probe.start_thread_only(exe,digest,work,"synthetic-model")
+                calls=[json.loads(line) for line in (work/"writes").read_text().splitlines()]
+                self.assertEqual([x["method"] for x in calls],list(probe.METHODS[:count]))
+                self.assertEqual(result["writes"],count)
+                self.assertEqual(result["status"],"blocked")
+                self.assertEqual(result["turn_start_writes"],0)
+                self.assertEqual(result["provider_turns"],0)
+                self.assertNotIn("PRIVATE",json.dumps(result))
+                self.assertNotIn(str(work),json.dumps(result))
+                if mode=="stderr_timeout":
+                    self.assertEqual(result["category"],"timeout")
+                    self.assertNotIn("stderr_summary",result)
+                    continue
+                self.assertEqual(result["category"],"stderr")
+                summary=result["stderr_summary"]
+                self.assertLessEqual(summary["records"],probe.STDERR_MAX_RECORDS)
+                if expected:self.assertGreater(summary["category_counts"][expected],0)
+                if mode=="stderr_dup":self.assertEqual(summary["duplicate_known_records"],1)
+                if mode=="stderr_mixed":
+                    self.assertEqual(summary["severity_counts"],{"warn":1,"error":1,"unknown":0})
+                if mode=="stderr_partial":self.assertTrue(summary["partial_record"])
+                if mode in {"stderr_long","stderr_bound","stderr_many"}:self.assertTrue(summary["truncated"])
 
     def test_pinned_schema_method_catalog(self):
         notifications=probe.SERVER_NOTIFICATION_METHODS_V0180

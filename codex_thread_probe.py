@@ -304,91 +304,174 @@ def inspect_thread(result, workspace, model):
     return {"field_types": types, "checks": checks}
 
 
+# Pinned app-server lib.rs (rust-v0.180.0, blob
+# 96776356cae418cbd3c6cb98d1bbdadd311ec60e) L748–773 selects JSON tracing
+# with LOG_FORMAT=json; L792–805 identifies the exact producers below.
+# Classification ONLY. Any stderr bytes still block, including known records.
+STDERR_MAX_BYTES = 16 * 1024
+STDERR_MAX_RECORDS = 16
+STDERR_MAX_LINE = 2048
+STDERR_SEVERITIES = {"WARN": "warn", "ERROR": "error"}
+STDERR_FIXED_PRODUCERS = {
+    ("codex_app_server::log_dir", "diagnostic database unavailable",
+     "diagnostic_database_unavailable"): "diagnostic_database_unavailable",
+}
+
+
+def summarize_stderr(data, *, incomplete=False):
+    """Bound input and expose finite vocabulary/counts, not even a text hash."""
+    clipped = len(data) > STDERR_MAX_BYTES
+    data = data[:STDERR_MAX_BYTES]
+    # split only LF: escaped newlines are part of a single JSON record.
+    lines = data.split(b"\n")
+    partial = bool(lines.pop())
+    truncated = clipped or incomplete or len(lines) > STDERR_MAX_RECORDS
+    severities = {x: 0 for x in ("warn", "error", "unknown")}
+    categories = {x: 0 for x in ("diagnostic_database_unavailable",
+                                  "unknown", "malformed", "oversize")}
+    for line in lines[:STDERR_MAX_RECORDS]:
+        severity = "unknown"
+        category = "malformed"
+        if len(line) > STDERR_MAX_LINE:
+            category = "oversize"
+            truncated = True
+        else:
+            try:
+                value = cli.parse_json(line)
+            except relay.RelayError:
+                value = None
+            if (type(value) is dict and type(value.get("timestamp")) is str
+                    and type(value.get("target")) is str
+                    and type(value.get("fields")) is dict
+                    and type(value.get("level")) is str):
+                severity = STDERR_SEVERITIES.get(value["level"], "unknown")
+                fields = value["fields"]
+                category = "unknown"
+                message, event = fields.get("message"), fields.get("event.name")
+                if severity == "warn" and type(message) is str and type(event) is str:
+                    category = STDERR_FIXED_PRODUCERS.get(
+                        (value["target"], message, event), "unknown")
+        severities[severity] += 1
+        categories[category] += 1
+    return {"records": sum(severities.values()), "severity_counts": severities,
+            "category_counts": categories,
+            "duplicate_known_records": max(0, categories["diagnostic_database_unavailable"] - 1),
+            "partial_record": partial, "truncated": truncated}
+
+
+
 def start_thread_only(executable, digest, workspace, model):
     # This diagnostic never establishes a billing or live-tool readiness claim.
     report = {"status": "blocked", "phase": "binary", "category": "unconfirmed",
               "write_attempts": 0, "writes": 0, "turn_start_writes": 0,
               "provider_turns": 0}
-    proc = writer = worker = None
+    proc = writer = worker = stderr_worker = None
+    stderr_seen = threading.Event()
+    stderr_done = threading.Event()
+    stderr_bytes = bytearray()
+    stderr_lock = threading.Lock()
     stopped = threading.Event()
     messages = queue.Queue(maxsize=16)
     try:
         cli.check_binary(executable, digest)
         report["phase"] = "startup"
-        env = {k: v for k, v in cli.child_env().items() if k.upper() != "RUST_LOG"}
+        env = {k: v for k, v in cli.child_env().items() if k.upper() not in {"RUST_LOG", "LOG_FORMAT"}}
         env["RUST_LOG"] = "warn"
-        with tempfile.TemporaryFile() as stderr:
-            proc = subprocess.Popen([str(executable), "app-server"], stdin=subprocess.PIPE,
-                                    stdout=subprocess.PIPE, stderr=stderr, cwd=str(workspace),
-                                    env=env, shell=False, start_new_session=os.name == "posix")
-            def reader():
-                total = 0
+        env["LOG_FORMAT"] = "json"
+        proc = subprocess.Popen([str(executable), "app-server"], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(workspace),
+                                env=env, shell=False, start_new_session=os.name == "posix")
+        def stderr_reader():
+            try:
+                while len(stderr_bytes) <= STDERR_MAX_BYTES:
+                    raw = proc.stderr.read1(min(4096, STDERR_MAX_BYTES + 1 - len(stderr_bytes)))
+                    if not raw:
+                        stderr_done.set()
+                        return
+                    with stderr_lock:
+                        stderr_bytes.extend(raw)
+                        stderr_seen.set()
+                stderr_done.set()
+            except (OSError, ValueError):
+                stderr_seen.set()
+
+        stderr_worker = threading.Thread(target=stderr_reader, daemon=True)
+        stderr_worker.start()
+
+        def reader():
+            total = 0
+            try:
+                while not stopped.is_set():
+                    raw = proc.stdout.readline(cli.MAX_OUTPUT + 1)
+                    total += len(raw)
+                    item = raw if raw and total <= cli.MAX_OUTPUT else None
+                    messages.put(item, timeout=1)
+                    if item is None:
+                        return
+            except (OSError, ValueError, queue.Full):
+                return
+        worker = threading.Thread(target=reader, daemon=True)
+        worker.start()
+        writer = Writer(proc.stdin, workspace, model)
+        deadline = time.monotonic() + cli.TIMEOUT
+        startup = StartupWindow()
+
+        def receive(expected):
+            while time.monotonic() < deadline:
+                if stderr_seen.is_set():
+                    raise Blocked("stderr")
                 try:
-                    while not stopped.is_set():
-                        raw = proc.stdout.readline(cli.MAX_OUTPUT + 1)
-                        total += len(raw)
-                        item = raw if raw and total <= cli.MAX_OUTPUT else None
-                        messages.put(item, timeout=1)
-                        if item is None:
-                            return
-                except (OSError, ValueError, queue.Full):
-                    return
-            worker = threading.Thread(target=reader, daemon=True)
-            worker.start()
-            writer = Writer(proc.stdin, workspace, model)
-            deadline = time.monotonic() + cli.TIMEOUT
-            startup = StartupWindow()
+                    raw = messages.get(timeout=.05)
+                except queue.Empty:
+                    if proc.poll() is not None:
+                        raise Blocked("child_exit")
+                    continue
+                if raw is None:
+                    raise Blocked("eof_or_output_bound")
+                try:
+                    value = cli.parse_json(raw)
+                except relay.RelayError:
+                    raise Blocked("invalid_json") from None
+                def reject():
+                    category, method = rejection_shape(value, expected)
+                    if method is not None:
+                        report["method"] = method
+                    raise Blocked(category)
+                if not isinstance(value, dict):
+                    reject()
+                if startup.consume(value, expected, report):
+                    del value, raw
+                    continue
+                if type(value.get("id")) is not int or value["id"] != expected:
+                    reject()
+                if set(value) == {"id", "error"} and isinstance(value["error"], dict):
+                    raise Blocked("rpc_error")
+                if set(value) != {"id", "result"} or not isinstance(value["result"], dict):
+                    reject()
+                if stderr_seen.is_set():
+                    raise Blocked("stderr")
+                return value["result"]
+            raise Blocked("timeout")
 
-            def receive(expected):
-                while time.monotonic() < deadline:
-                    if os.fstat(stderr.fileno()).st_size:
-                        raise Blocked("stderr")
-                    try:
-                        raw = messages.get(timeout=.05)
-                    except queue.Empty:
-                        if proc.poll() is not None:
-                            raise Blocked("child_exit")
-                        continue
-                    if raw is None:
-                        raise Blocked("eof_or_output_bound")
-                    try:
-                        value = cli.parse_json(raw)
-                    except relay.RelayError:
-                        raise Blocked("invalid_json") from None
-                    def reject():
-                        category, method = rejection_shape(value, expected)
-                        if method is not None:
-                            report["method"] = method
-                        raise Blocked(category)
-                    if not isinstance(value, dict):
-                        reject()
-                    if startup.consume(value, expected, report):
-                        del value, raw
-                        continue
-                    if type(value.get("id")) is not int or value["id"] != expected:
-                        reject()
-                    if set(value) == {"id", "error"} and isinstance(value["error"], dict):
-                        raise Blocked("rpc_error")
-                    if set(value) != {"id", "result"} or not isinstance(value["result"], dict):
-                        reject()
-                    return value["result"]
-                raise Blocked("timeout")
-
-            report["phase"] = "initialize"
-            writer.send(writer.requests[0])
-            receive(0)
-            writer.confirmed_initialize = True
-            writer.send(writer.requests[1])
-            report["phase"] = "thread_start"
-            writer.send(writer.requests[2])
-            result = receive(1)
-            report["phase"] = "thread_response"
-            report.update(inspect_thread(result, workspace, model))
-            if os.fstat(stderr.fileno()).st_size:
-                raise Blocked("stderr")
-            if not all(report["checks"].values()):
-                raise Blocked("field_check")
-            report["category"] = "thread_observed_no_turn"
+        report["phase"] = "initialize"
+        writer.send(writer.requests[0])
+        receive(0)
+        writer.confirmed_initialize = True
+        if stderr_seen.is_set():
+            raise Blocked("stderr")
+        writer.send(writer.requests[1])
+        report["phase"] = "thread_start"
+        if stderr_seen.is_set():
+            raise Blocked("stderr")
+        writer.send(writer.requests[2])
+        result = receive(1)
+        report["phase"] = "thread_response"
+        report.update(inspect_thread(result, workspace, model))
+        if stderr_seen.is_set():
+            raise Blocked("stderr")
+        if not all(report["checks"].values()):
+            raise Blocked("field_check")
+        report["category"] = "thread_observed_no_turn"
     except Blocked as exc:
         report["category"] = str(exc)
     except (OSError, ValueError, TypeError, relay.RelayError):
@@ -401,6 +484,16 @@ def start_thread_only(executable, digest, workspace, model):
             rt.stop_child(proc)
             proc.stdin.close()
             proc.stdout.close()
+        if stderr_worker is not None:
+            stderr_worker.join(timeout=2)
+            if stderr_seen.is_set() or not stderr_done.is_set():
+                report["category"] = "stderr"
+                with stderr_lock:
+                    captured = bytes(stderr_bytes)
+                report["stderr_summary"] = summarize_stderr(
+                    captured, incomplete=not stderr_done.is_set())
+            if not stderr_worker.is_alive():
+                proc.stderr.close()
         if worker is not None:
             worker.join(timeout=2)
     return report
