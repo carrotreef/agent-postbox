@@ -75,3 +75,14 @@ wrong-type or mismatched response IDs, unexpected field sets, invalid
 result/error types, and rejected remote-control snapshots. Only fixed known
 method labels or `unknown` appear in reports; IDs and arbitrary method names
 are never emitted. These labels do not change the receive or send allowlists.
+
+The diagnostic vocabulary is pinned to official Codex
+[rust-v0.180.0 ServerNotification.json](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server-protocol/schema/json/ServerNotification.json)
+(88 methods) and
+[ServerRequest.json](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server-protocol/schema/json/ServerRequest.json)
+(10 methods). The fixed sets were extracted from each `oneOf` member's
+single `properties.method.enum` string. Schema blob IDs are recorded in
+source; tests pin the sorted-list digest and counts. Known-but-disallowed
+notifications and requests remain blocked. Client-only methods and unknown
+strings are labeled `unknown`; no dynamic schema loading or raw response
+logging is used at runtime.

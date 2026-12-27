@@ -51,6 +51,10 @@ with Path("writes").open("w",encoding="utf8") as log:
         elif mode=="bad_result":emit({"id":1,"result":["PRIVATE"]})
         elif mode=="bad_error":emit({"id":1,"error":"PRIVATE"})
         elif mode=="known_notification":emit({"method":"thread/started","params":{"thread":"PRIVATE"}})
+        elif mode=="startup_notification":emit({"method":"mcpServer/startupStatus/updated","params":{"secret":"PRIVATE"}})
+        elif mode=="config_notification":emit({"method":"configWarning","params":{"secret":"PRIVATE"}})
+        elif mode=="skills_notification":emit({"method":"skills/changed","params":{"secret":"PRIVATE"}})
+        elif mode=="permissions_request":emit({"id":7,"method":"item/permissions/requestApproval","params":{"secret":"PRIVATE"}})
         elif mode=="unknown_private":emit({"method":"PRIVATE_METHOD","params":{"private":"PRIVATE"}})
         elif mode=="invalid_method":emit({"method":["PRIVATE"],"params":{}})
         elif mode=="remote_bad":emit({"method":"remoteControl/status/changed","params":{"status":"PRIVATE"}})
@@ -82,6 +86,8 @@ class ThreadProbeTests(unittest.TestCase):
             ("bad_error","error_type",3),("known_notification","unexpected_notification",3),
             ("unknown_private","unexpected_notification",3),("invalid_method","method_type",3),
             ("remote_bad","remote_snapshot_rejected",3),("remote_good","thread_observed_no_turn",3),
+            ("startup_notification","unexpected_notification",3),("config_notification","unexpected_notification",3),
+            ("skills_notification","unexpected_notification",3),("permissions_request","server_request",3),
         ):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
                 work=Path(tmp)
@@ -99,13 +105,32 @@ class ThreadProbeTests(unittest.TestCase):
                 self.assertEqual(result["phase"], "thread_response" if category in {
                     "thread_observed_no_turn", "field_check"} else
                     ("initialize" if mode=="bad_init" else "thread_start"))
-                labels={"unknown":"turn/start","request":"item/commandExecution/requestApproval",
+                labels={"unknown":"unknown","request":"item/commandExecution/requestApproval",
                         "known_notification":"thread/started","unknown_private":"unknown",
-                        "invalid_method":"unknown","remote_bad":"remoteControl/status/changed"}
+                        "invalid_method":"unknown","remote_bad":"remoteControl/status/changed",
+                        "startup_notification":"mcpServer/startupStatus/updated","config_notification":"configWarning",
+                        "skills_notification":"skills/changed","permissions_request":"item/permissions/requestApproval"}
                 self.assertEqual(result.get("method"),labels.get(mode))
                 self.assertNotIn("PRIVATE",json.dumps(result))
                 self.assertNotIn(str(work),json.dumps(result))
                 self.assertNotIn("synthetic-model",json.dumps(result))
+
+    def test_pinned_schema_method_catalog(self):
+        notifications=probe.SERVER_NOTIFICATION_METHODS_V0180
+        requests=probe.SERVER_REQUEST_METHODS_V0180
+        self.assertEqual((len(notifications),len(requests)),(88,10))
+        self.assertFalse(notifications & requests)
+        canonical="\n".join(sorted(notifications))+"\n--requests--\n"+"\n".join(sorted(requests))+"\n"
+        self.assertEqual(hashlib.sha256(canonical.encode()).hexdigest(),"47a8e63aa48e486cb3ad6e2a4ab5680823e14bac01a931bdb6695d4e0d78f36a")
+        for method in notifications:
+            self.assertEqual(probe.rejection_shape({"method":method,"params":{"secret":"PRIVATE"}},1),
+                             ("unexpected_notification",method))
+        for method in requests:
+            self.assertEqual(probe.rejection_shape({"method":method,"id":5,"params":{"secret":"PRIVATE"}},1),
+                             ("server_request",method))
+        for method in ("turn/start","PRIVATE_METHOD","mcpServer/startupStatus/updated?PRIVATE"):
+            self.assertEqual(probe.rejection_shape({"method":method,"params":{}},1),
+                             ("unexpected_notification","unknown"))
 
     def test_stdin_boundary_rejects_before_writing(self):
         stream=io.BytesIO()
