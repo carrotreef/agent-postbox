@@ -43,3 +43,131 @@ Official interface references:
 - [Antigravity credit controls](https://antigravity.google/docs/cli/credits/)
 - [Antigravity MCP workspace configuration](https://antigravity.google/docs/mcp/)
 - [Codex app-server protocol](https://learn.chatgpt.com/docs/app-server)
+
+## Explicit Codex thread-only diagnostic (no inference)
+
+On a local machine with a verified official Codex executable and the private
+configuration above, optionally run:
+
+    python codex_thread_probe.py --config private-probe.json --model MODEL_ID
+
+This separately authorized diagnostic starts an ephemeral read-only thread in a
+fresh workspace with approvalPolicy=never. Its only stdin writes are initialize,
+initialized, and thread/start, in that order after a matched initialize
+response. It never sends turn/start, model prompts, approval replies, or MCP
+calls. Do not use the script as an execution adapter. Status is always blocked
+for dispatch, even when the thread is observed; exit 0 only denotes a matched
+thread response with the diagnostic field checks. Exit 2 indicates a blocker.
+
+The JSON report contains fixed phase/category names, known field names, types,
+boolean checks and counts (no raw responses, IDs, paths, account values or raw
+stderr). The nullable serviceTier shape accepts null and omission; that is not
+evidence of a no-extra-billing policy. A missing networkAccess on readOnly is
+treated as the documented false default. This is not runtime permission
+attestation. Missing, mismatched or unexpected RPC responses, stderr, or a
+timeout block the diagnostic. Do not relax the sandbox or approval policy to
+make an environmental failure pass. An operator must separately inspect the
+official client locally for any failing phase.
+
+The blocked response classifier distinguishes non-object envelopes, unknown or
+unexpected notifications, server requests, invalid method types, missing,
+wrong-type or mismatched response IDs, unexpected field sets, invalid
+result/error types, and rejected remote-control snapshots. Only fixed known
+method labels or `unknown` appear in reports; IDs and arbitrary method names
+are never emitted. These labels do not change the receive or send allowlists.
+
+The diagnostic vocabulary is pinned to official Codex
+[rust-v0.180.0 ServerNotification.json](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server-protocol/schema/json/ServerNotification.json)
+(88 methods) and
+[ServerRequest.json](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server-protocol/schema/json/ServerRequest.json)
+(10 methods). The fixed sets were extracted from each `oneOf` member's
+single `properties.method.enum` string. Schema blob IDs are recorded in
+source; tests pin the sorted-list digest and counts. Known-but-disallowed
+notifications and requests remain blocked. Client-only methods and unknown
+strings are labeled `unknown`; no dynamic schema loading or raw response
+logging is used at runtime.
+
+For official v0.180.0 only the documented initial workspace-routing notification
+shape is additionally recognized while waiting for the thread/start result.
+The [pinned app-server routing documentation](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server/README.md#L964-L970)
+distinguishes the positive `workspaceRoutingReady` reason from login/logout
+or workspace switch (null reason). The exact
+[AccountUpdatedNotification schema](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server-protocol/schema/json/v2/AccountUpdatedNotification.json)
+provides nullable fixed enum shapes. At most one such no-ID notice is consumed,
+with only documented fields and a valid optional timestamp; it is discarded
+immediately and the correlated thread result is still required. Missing/null
+or other reasons, malformed params, duplicate or out-of-phase notices and
+server requests fail closed. The report may signal a boolean notice observed;
+it never includes account values or payload. No account/read, extra writes,
+turn/start, billing assertion, or dispatch authorization follows.
+
+### Bounded startup notification window
+
+The [pinned initialization implementation](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server/src/message_processor.rs#L886-L918)
+queues config warnings and the remote snapshot before joining broadcasts.
+The account-routing readiness and [skills watcher](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server/src/skills_watcher.rs#L134-L168)
+may arrive asynchronously. The latter clears the skill cache and emits an
+empty notification; the probe neither reads nor caches skills.
+
+One centralized thread-response window recognizes three optional, independent
+one-use notices: exact disabled remote snapshot, exact positive routing
+readiness, and strictly empty `skills/changed` params. The common envelope
+has no ID and permits only a valid optional timestamp. Any order is allowed
+but no more than three accepted notices in total, inside the existing time,
+queue and byte bounds; the correlated thread response remains mandatory.
+No warnings, unknown notifications, interactive requests or additional
+outbound operations are authorized. This is a deliberately narrow policy,
+not a claim to enumerate all possible server startup events.
+
+
+### Bounded stderr diagnosis (still a blocking condition)
+
+Official [app-server v0.180.0 logging initialization](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server/src/lib.rs#L748-L773)
+supports `LOG_FORMAT=json` alongside `RUST_LOG=warn`. Only the probe child
+gets these settings. No logging suppression, global configuration edit, or
+new RPC is involved. A separate reader captures at most 16 KiB plus one
+overflow-detection byte in memory; no stderr file is written. On stderr
+observation the diagnostic stops, terminates the direct child (POSIX process
+group), and reports only fixed severity/category counts, partial-record and
+truncation flags. A pending reader is bounded by the cleanup timeout; an
+incomplete capture is labeled truncated. At most 16 complete LF/CRLF JSON
+records, with a 2 KiB per-record parsing bound, are inspected. Counts describe
+the captured prefix, not an exhaustive log of a terminated process.
+
+The fixed producer table below is pinned to rust-v0.180.0. Thread/start
+loads configuration ([thread processor L1657–1663](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L1657-L1663))
+before starting the thread. All rows require WARN, exact target and exact
+static message. For a site without event.name the field must be absent (not
+null). These are candidate producers, not a finding about the observed
+unknown WARN. The default targets derive from the Rust module and crate name
+([core Cargo.toml](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/Cargo.toml)).
+
+| Category | Target | Exact message | event.name | Pinned site |
+|---|---|---|---|---|
+| diagnostic_database_unavailable | codex_app_server::log_dir | diagnostic database unavailable | diagnostic_database_unavailable | [lib.rs L792–798](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server/src/lib.rs#L792-L798) |
+| legacy_permission_read_only_fallback | codex_core::config | derived permission profile cannot be represented as a legacy sandbox policy; falling back to read-only | absent | [config/mod.rs L4212–4217](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/config/mod.rs#L4212-L4217) |
+| approval_policy_required_default | codex_core::config | default approval policy is disallowed by requirements; falling back to required default | absent | [config/mod.rs L4312–4317](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/config/mod.rs#L4312-L4317) |
+| approvals_reviewer_required_default | codex_core::config | default approvals reviewer is disallowed by requirements; falling back to required default | absent | [config/mod.rs L4805–4810](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/config/mod.rs#L4805-L4810) |
+| guardian_policy_startup_failed | codex_core::thread_manager | could not load Guardian policy for startup | absent | [thread_manager.rs L3059–3073](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/thread_manager.rs#L3059-L3073) |
+| analytics_selectors_failed | codex_core::thread_manager | failed to resolve analytics resource selectors | absent | [thread_manager.rs L3257–3267](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/thread_manager.rs#L3257-L3267) |
+
+No wildcard, substring, arbitrary event name or dynamic-message pattern is used.
+Unrecognized structured, malformed, overlong, duplicate, partial or oversized
+diagnostics remain blocked. Even named producers remain blocked; the
+classifier is not an allowlist. If a config/Guardian fallback is observed,
+review the official managed requirements and effective configuration locally;
+do not override requirements, switch reviewer, weaken isolation or auto-retry.
+Only another explicit zero-turn diagnostic with unchanged gates can verify a
+locally corrected configuration. Analytics warning alone is not proof of
+a thread-start root cause. Arbitrary targets, field values, raw text, timestamps,
+identifiers, paths, account/configuration details and message hashes are
+never exported. The summary may contain warn/error/unknown counts, six fixed
+producer categories plus unknown/malformed/oversize counts, duplicate count and
+bounds flags. A valid thread response accompanied by stderr is not success.
+The send allowlist, read-only sandbox, never-approval policy and zero-turn
+boundary are unchanged.
+
+Cleanup also rechecks stderr after a correlated response. Unconfirmed child or
+stdout-reader cleanup cannot produce a successful diagnostic; bounded reader
+joins avoid blocking on a pipe still held by a reader. Neither the cleanup
+result nor the stderr categories authorize dispatch.
