@@ -41,7 +41,7 @@ The responsive team workspace shows four phases: kickoff, discussion, conclusion
 
 ## Local-controller clarification
 
-Open a [local offline discussion](local-offline.md) that was run with `--human-questions`. When it reaches `@user`, the chat displays the question and its ID. In read-only or Live view it is visible but not editable. Start the UI with `--write` and pause Live view to enter and explicitly confirm the reply. Both browser and CLI replies use the same question-specific receipt and reject a conflicting or stale answer.
+Open a [local offline discussion](local-offline.md) that was run with `--human-questions`. When it reaches `@user`, the chat displays the question and its ID. In read-only or Live view it is visible but not editable. Start the UI with `--write` and pause Live view to enter and explicitly confirm the reply. Both browser and CLI replies use the same question-specific receipt and reject a conflicting or stale answer. The server counts UTF-8 bytes (not browser characters): replies above 1024 bytes are rejected, and the verified form's error page shows the actual byte count and a link back to the selected group and language. Review the current question and shorten the reply before confirming again. Typing `@user` in ordinary manual chat does not create a confirmation form.
 
 After confirmation the page shows “已回复，待继续” / “Reply recorded; awaiting resume”. Run the original controller command with `--resume` to continue. Replying does not launch a model; the separately configured resume action below requires its own confirmation. Ordinary message editing and conclusion controls remain available for manual groups; local-managed groups use only their controller and this confirmation form.
 
