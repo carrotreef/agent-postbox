@@ -1,3 +1,4 @@
+import html
 import http.client
 import hashlib
 import json
@@ -834,6 +835,117 @@ class UITests(unittest.TestCase):
         self.assertIn("view=mailbox", headers["Location"])
         self.assertEqual(self.post("/task", {"id": "badlang", "sender": "human", "recipient": "runner", "body": "x",
             "lang": "invalid", "view": "chat"})[0], 400)
+
+    def test_verified_error_context_recovers_nondefault_group_language_view(self):
+        group = {"group": "ux-original", "topic": "Synthetic original", "moderator": "human",
+                 "members": "solver=planner", "body": "Kickoff"}
+        self.assertEqual(self.post("/create", group)[0], 303)
+        self.assertEqual(self.post("/create", group | {"group": "ux-newer"})[0], 303)
+        form = {"group": "ux-original", "author": "solver", "event_id": "stable-id",
+                "body": "original contribution", "confirm": "reviewed"}
+        self.assertEqual(self.post("/post", form)[0], 303)
+        token = self.token()
+        with relay.connect(self.path) as db:
+            before = tuple(db.iterdump())
+        for lang, view, notice in (
+                ("zh", "chat", "此消息 ID 已用于不同内容"),
+                ("en", "mailbox", "This message ID already has different content")):
+            with self.subTest(lang=lang, view=view):
+                status, page, headers = self.post("/post", form | {
+                    "body": "private-canary-conflicting-content", "lang": lang, "view": view}, token=token)
+                self.assertEqual(status, 409)
+                self.assertIn(notice, page)
+                self.assertIn(f"<html lang='{lang}'>", page)
+                self.assertIn("default-src 'none'", headers["Content-Security-Policy"])
+                self.assertNotIn(token, page)
+                self.assertNotIn("private-canary-conflicting-content", page)
+                link = html.unescape(re.search(r"<a href='([^']+)'>", page).group(1))
+                self.assertEqual(link, f"/?lang={lang}&view={view}&group=ux-original")
+                status, recovered, _ = self.request(link)
+                self.assertEqual(status, 200)
+                self.assertIn("Synthetic original", recovered)
+        with relay.connect(self.path) as db:
+            self.assertEqual(tuple(db.iterdump()), before)
+
+    def test_utf8_reply_error_returns_exact_pending_question_and_short_retry(self):
+        import local_offline as local
+        q = self.seed_local_question("ux-question")
+        self.seed_local_question("ux-other")
+        form = {"group": "ux-question", "question_id": q["id"], "question_hash":q["hash"],
+                "confirm": "reply-reviewed", "lang": "zh", "view": "chat"}
+        token = self.token()
+        with relay.connect(self.path) as db:
+            before = tuple(db.iterdump())
+        with patch("local_offline.call_model", side_effect=AssertionError("Do not invoke model")), \
+             patch("local_offline.run_discussion", side_effect=AssertionError("Do not resume model")):
+            for lang, body, notice in (("zh", "测"*342, "1026 字节"), ("en", "😀"*257, "1028 bytes")):
+                with self.subTest(lang=lang):
+                    status, page, _ = self.post("/human-reply", form | {"lang": lang, "body": body}, token=token)
+                    self.assertEqual(status, 409)
+                    self.assertIn(notice, page)
+                    self.assertIn(str(local.ANSWER_BYTES), page)
+                    self.assertNotIn(body, page)
+                    self.assertNotIn(token, page)
+                    self.assertNotIn(q["hash"], page)
+                    link = html.unescape(re.search(r"<a href='([^']+)'>", page).group(1))
+                    self.assertEqual(link, f"/?lang={lang}&view=chat&group=ux-question")
+                    status, pending, _ = self.request(link)
+                    self.assertEqual(status, 200)
+                    self.assertIn('action="/human-reply"', pending)
+                    self.assertIn(f'name="question_hash" value="{q["hash"]}"', pending)
+            with relay.connect(self.path) as db:
+                self.assertEqual(tuple(db.iterdump()), before)
+            # Exactly at the UTF-8 bound, not the character count.
+            answer = "测"*340 + "ABCD"
+            self.assertEqual(len(answer.encode("utf-8")), local.ANSWER_BYTES)
+            status, _, headers = self.post("/human-reply", form | {"body": answer}, token=token)
+            self.assertEqual(status, 303)
+            self.assertIn("group=ux-question", headers["Location"])
+            self.assertIn("已回复，待继续", self.request(headers["Location"])[1])
+        with relay.connect(self.path) as db:
+            self.assertEqual(sum(r["event_id"].startswith("local-reply.") for r in relay.group_view(db,"ux-question")["events"]), 1)
+            self.assertFalse(any(r["event_id"].startswith("local-reply.") for r in relay.group_view(db,"ux-other")["events"]))
+
+    def test_unverified_error_requests_do_not_reflect_context_or_mutate(self):
+        q = self.seed_local_question("ux-context")
+        form = {"group": "ux-context", "question_id": q["id"], "question_hash": q["hash"],
+                "body": "untrusted-canary", "confirm": "reply-reviewed", "lang": "zh", "view":"chat"}
+        token = self.token()
+        with relay.connect(self.path) as db:
+            before = tuple(db.iterdump())
+        cases = [
+            (form, "x"*43, {}, 403),
+            (form, token, {"Origin":"https://evil.example"}, 403),
+            (form, token, {"Sec-Fetch-Site":"cross-site"}, 403),
+            (form, token, {"Host":"evil.example"}, 403),
+            (form | {"group":"//evil.example/<script>"}, token, {}, 409),
+            (form | {"lang":"bad-language"}, token, {}, 400),
+            (form | {"view":"//evil.example"}, token, {}, 400),
+            (form | {"return_to":"https://evil.example"}, token, {}, 400),
+            (form | {"confirm":"unconfirmed"}, token, {}, 400),
+        ]
+        for candidate, csrf, headers, expected in cases:
+            with self.subTest(headers=headers, candidate=candidate.keys(), expected=expected):
+                status, page, _ = self.post("/human-reply", candidate, token=csrf, headers=headers)
+                self.assertEqual(status, expected)
+                self.assertIn("Request rejected", page)
+                self.assertIn("href='/'", page)
+                for secret in ("ux-context", "untrusted-canary", "evil.example", token, q["hash"]):
+                    self.assertNotIn(secret, page)
+        raw = urlencode({"csrf": token, **form}).encode("ascii") + b"&lang=en"
+        status, page, _ = self.request("/human-reply", method="POST", raw=raw,
+                                       headers={"Content-Type":"application/x-www-form-urlencoded"})
+        self.assertEqual(status, 400)
+        self.assertIn("href='/'", page)
+        self.assertNotIn("ux-context", page)
+        # Authenticated but absent group falls back to the same language/view
+        # without publishing a link to a nonexistent request-supplied ID.
+        status, page, _ = self.post("/human-reply", form | {"group":"no-such-group"}, token=token)
+        self.assertEqual(status, 409)
+        self.assertIn("href='/?lang=zh&amp;view=chat'", page)
+        self.assertNotIn("no-such-group", page)
+        with relay.connect(self.path) as db:
+            self.assertEqual(tuple(db.iterdump()), before)
 
     def test_real_entrypoint(self):
         proc = subprocess.Popen([sys.executable, str(ROOT / "postbox_ui.py"), "--db", str(self.path), "--port", "0"],

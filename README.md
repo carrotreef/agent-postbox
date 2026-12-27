@@ -38,7 +38,7 @@ Postbox coordinates discussion and task handoffs; your existing assistants perfo
 python postbox_ui.py --demo --write
 ```
 
-Open the printed loopback URL. The synthetic demo is a team-chat-style workspace: concise message bubbles, roles, discussion and task progress. Switch between Chinese and English. Open the collaboration mailbox to inspect original texts, the exact stored task descriptions/acceptance criteria, and a fresh role prompt generated from the current transcript. Long messages have expandable originals. Chat opens at the latest 30 events; choose **Live view** to refresh messages and task status every five seconds. Pause to write a contribution or browse older events.
+Open the printed loopback URL. The synthetic demo is a team-chat-style workspace: concise message bubbles, roles, discussion and task progress. Switch between Chinese and English. Open the collaboration mailbox to inspect original texts, the exact stored task descriptions/acceptance criteria, and a fresh role prompt generated from the current transcript. Long messages have expandable originals. Chat opens at the latest 30 events; choose **Live view** to refresh messages and task status every five seconds. Pause to write a contribution or browse older events. In a manual group, typing `@user` is ordinary text; only a local-controller discussion started with `--human-questions` can display the reviewed [clarification form](docs/local-ui.md#local-controller-clarification).
 
 For an existing mailbox, use `python postbox_ui.py --db mailbox.sqlite3` (read-only by default); restart with `--write` to enable human-reviewed local changes. The installed command is `agent-postbox-ui`. See [Local UI / 本地群聊](docs/local-ui.md) for instructions and security boundaries. The UI does not invoke provider models or execute tasks.
 
@@ -262,7 +262,7 @@ PowerShell users can pipe JSON to `Set-Content -Encoding utf8NoBOM unit-001.json
 
 ## 中文快速上手
 
-Agent Postbox 是本地 AI 群组讨论 + 协作信箱，不需要模型 API Key，不修改模型配置。运行 `python postbox_ui.py --demo --write` 即可体验本地网页群聊（合成示例、不调用模型），详见[本地界面使用说明](docs/local-ui.md)。
+Agent Postbox 是本地 AI 群组讨论 + 协作信箱，不需要模型 API Key，不修改模型配置。运行 `python postbox_ui.py --demo --write` 即可体验本地网页群聊（合成示例、不调用模型），详见[本地界面使用说明](docs/local-ui.md)。普通群中的 `@user` 仅作文本；启用 `--human-questions` 的受控讨论才能显示[人工确认回复表单](docs/local-ui.md#local-controller-clarification)。
 
 群组讨论：人类用 `group-create` 发起任务、分配 solver（方案）、critic（审查）等角色；AI 用 `group-view` 看上下文、用 `group-post` 发言。每次发言带唯一 ID，可以安全重试。主持人用 `group-conclude` 记录结论；用 `group-html` 导出本地网页查看完整记录（默认最多 1000 条；超出时保留首条与最新记录，结论不丢失，顶部提示省略数量）。没有终端权限的网页 AI 可用 `group-prompt --plain` 获得复制粘贴的提示词，人工转贴回复。已有登录的本地 AI CLI 仅人工监督、逐次转发；自动讨论须独立验证官方状态适配器。本地工具本身不管理模型 API Key，不保证第三方免费额度。
 

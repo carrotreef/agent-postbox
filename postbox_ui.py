@@ -1037,8 +1037,39 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
         self.close_connection = True
 
-    def error_page(self, status, message):
-        self.respond(status, f"<!doctype html><meta charset='utf-8'><title>Request rejected</title><h1>Request rejected</h1><p>{esc(message)}</p><p><a href='/'>Return to workspace</a></p>")
+    def error_page(self, status, message, *, context=None, reply_bytes=None):
+        # The default path is also used before authentication. Never echo
+        # form-derived context until the strict POST gates have passed.
+        if context is None:
+            self.respond(status, f"<!doctype html><meta charset='utf-8'><title>Request rejected</title><h1>Request rejected</h1><p>{esc(message)}</p><p><a href='/'>Return to workspace</a></p>")
+            return
+        lang, view, group = context
+        params = {"lang": lang, "view": view}
+        if group is not None:
+            try:
+                with readonly(self.server.path) as db:
+                    exists = db.execute("SELECT 1 FROM groups WHERE id=?", (group,)).fetchone()
+            except (relay.RelayError, OSError, sqlite3.Error, ValueError):
+                exists = None
+            if exists is not None:
+                params["group"] = group
+        title = t(lang, "请求被拒绝", "Request rejected")
+        if reply_bytes is not None:
+            notice = t(lang,
+                       f"回复实际为 {reply_bytes} 字节，最多 {local.ANSWER_BYTES} UTF-8 字节。请缩短回复后重试。",
+                       f"Your reply is {reply_bytes} bytes; the limit is {local.ANSWER_BYTES} UTF-8 bytes. Shorten it and retry.")
+        elif status == 409 and message == "event ID already exists with different content":
+            notice = t(lang, "此消息 ID 已用于不同内容。请返回群聊、核对已有消息后再提交。",
+                       "This message ID already has different content. Return to the group, check the existing message, then submit again.")
+        elif status == 503:
+            notice = t(lang, "无法确认信箱变更。重试之前请检查当前状态。",
+                       "Mailbox change could not be confirmed. Inspect the current state before retrying.")
+        else:
+            # Do not reflect request fields or arbitrary backend exception text.
+            notice = t(lang, "操作未完成。请返回并核对当前状态和表单，再重试。",
+                       "The action was not completed. Return and check the current state and form before retrying.")
+        link = t(lang, "返回原群聊或信箱", "Return to your group or mailbox")
+        self.respond(status, f"<!doctype html><html lang='{lang}'><meta charset='utf-8'><title>{esc(title)}</title><h1>{esc(title)}</h1><p>{esc(notice)}</p><p><a href='{href(**params)}'>{esc(link)}</a></p></html>")
 
     def send_error(self, code, message=None, explain=None):
         self.error_page(code, "Unsupported or malformed request.")
@@ -1126,6 +1157,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body_started = False
+        context = None
+        reply_bytes = None
         try:
             parsed = self.guard(post=True)
             if parsed.path not in POST_FIELDS or parsed.query:
@@ -1156,6 +1189,17 @@ class Handler(BaseHTTPRequestHandler):
             lang, view = form.pop("lang", None), form.pop("view", None)
             if (lang is not None and lang not in ("zh", "en")) or (view is not None and view not in ("chat", "mailbox")):
                 raise RequestError(400, "Invalid language or view.")
+            # Only record syntactically validated context after CSRF and all
+            # request framing/field checks. Use a newly generated relative URL,
+            # never a supplied redirect, Referer, or request-body fragment.
+            group = form.get("group")
+            required_confirmation = {
+                "/post": "reviewed", "/conclude": "close", "/human-reply": "reply-reviewed",
+                "/local-resume": "resume-local", "/handoff-select": "select-reviewed",
+            }.get(parsed.path)
+            confirmed = required_confirmation is None or form.get("confirm") == required_confirmation
+            if confirmed and (group is None or relay.IDENTIFIER.fullmatch(group)):
+                context = (lang or "zh", view or "chat", group)
             location = self.mutate(parsed.path, form)
             if lang is not None or view is not None or parsed.path == "/task":
                 target = urlsplit(location)
@@ -1168,13 +1212,18 @@ class Handler(BaseHTTPRequestHandler):
         except RequestError as exc:
             if not body_started:
                 self.discard_rejected_post()
-            self.error_page(exc.status, exc.message)
+            self.error_page(exc.status, exc.message, context=context)
         except relay.RelayError as exc:
-            self.error_page(409, str(exc))
+            if context is not None and parsed.path == "/human-reply" and str(exc) == "human reply exceeds local byte limit":
+                # The controller already validated the question and rejected
+                # the content by its authoritative UTF-8 byte limit.
+                reply_bytes = len(form["body"].encode("utf-8"))
+            self.error_page(409, str(exc) if context is not None else "Invalid request or state.", context=context,
+                            reply_bytes=reply_bytes)
         except UnicodeError:
-            self.error_page(400, "Malformed UTF-8 form.")
+            self.error_page(400, "Malformed UTF-8 form.", context=context)
         except (OSError, sqlite3.Error, ValueError):
-            self.error_page(503, "Mailbox change could not be confirmed. Inspect the current state before retrying.")
+            self.error_page(503, "Mailbox change could not be confirmed. Inspect the current state before retrying.", context=context)
 
     def mutate(self, action, form):
         if action == "/local-resume":
