@@ -208,14 +208,26 @@ git checkout --detach cff12e79c4d982d35666709900e180c16494b49b
 git rev-parse HEAD
 git status --porcelain
 python --version
-# In the isolated environment, only if the MCP extra is missing:
 python -m pip install ".[mcp]"
+python -c "from importlib.metadata import version; print(version('mcp'))"
 python -m unittest discover -s tests -v
 python -m unittest discover -s tests -p test_reviewed_adapters.py -v
 ```
 
 Only setup may require downloading dependencies. Test execution requires
 no provider account, inference or external mailbox.
+
+**Check #17 before recording a pass.** Use the same Python interpreter
+for installation and both runs. Confirm the version printed above matches
+the [pinned MCP extra](https://github.com/carrotreef/agent-postbox/blob/cff12e79c4d982d35666709900e180c16494b49b/pyproject.toml#L16)
+(`mcp==1.29.0`). Without MCP, unittest can exit 0 while skipping the
+stdio checks. Require 172/172 passes in the full run and 4/4 in the
+reviewed-adapter rerun, with zero skips in both. Verify that the verbose
+full run reports `ok` for each of these tests.
+
+- `test_real_stdio_stale_commit_reconnect_replay` (also in the 4-test rerun)
+- `test_real_mcp_stdio_roundtrip`
+- `test_actual_scoped_mcp_stdio`
 
 For #20 and #21, repeat the checkout steps in separate directories with
 the corresponding PR number and commit from the table. After setup, run
